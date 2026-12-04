@@ -746,6 +746,19 @@ func registerGLFWClasses() error {
 			},
 			// NSTextInputClient methods.
 			{
+				// Return nil when text input is disabled so AppKit/TSM does not
+				// keep an active input context (or show macOS 14+ input-source /
+				// Caps Lock cursor indicator bubbles) while no input is focused.
+				Cmd: sel_inputContext,
+				Fn: func(self objc.ID, _ objc.SEL) objc.ID {
+					window := getGoWindow(self)
+					if window == nil || !window.native.textEnabled {
+						return 0
+					}
+					return self.SendSuper(sel_inputContext)
+				},
+			},
+			{
 				Cmd: sel_hasMarkedText,
 				Fn: func(self objc.ID, _ objc.SEL) bool {
 					window := getGoWindow(self)
@@ -886,10 +899,30 @@ func registerGLFWClasses() error {
 				Cmd: sel_firstRectForCharacterRange_actualRange,
 				Fn: func(self objc.ID, _ objc.SEL, _ nsRange, _ uintptr) cocoa.NSRect {
 					window := getGoWindow(self)
-					if window == nil {
+					if window == nil || !window.hasVisibleTextRect() {
 						return cocoa.NSRect{}
 					}
 					return window.textInputRect()
+				},
+			},
+			{
+				Cmd: sel_unionRectInVisibleSelectedRange,
+				Fn: func(self objc.ID, _ objc.SEL) cocoa.NSRect {
+					window := getGoWindow(self)
+					if window == nil || !window.hasVisibleTextRect() {
+						return cocoa.NSRect{}
+					}
+					return window.textInputRect()
+				},
+			},
+			{
+				Cmd: sel_preferredTextAccessoryPlacement,
+				Fn: func(self objc.ID, _ objc.SEL) int {
+					window := getGoWindow(self)
+					if window == nil || !window.hasVisibleTextRect() {
+						return nsTextCursorAccessoryPlacementInvisible
+					}
+					return nsTextCursorAccessoryPlacementUnspecified
 				},
 			},
 			{

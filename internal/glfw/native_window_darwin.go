@@ -11,19 +11,54 @@ import (
 	"github.com/ironpark/ggwd/internal/cocoa"
 )
 
+const (
+	nsTextCursorAccessoryPlacementUnspecified = 0
+	nsTextCursorAccessoryPlacementInvisible   = 3
+)
+
 func (w *Window) platformEnableDrag() error { return nil }
 
 func (w *Window) platformSetTextInputEnabled(enabled bool) {
 	if !enabled {
-		w.platform.view.Send(sel_inputContext).Send(sel_discardMarkedText)
+		// Read super's inputContext directly because our overridden
+		// inputContext already returns nil while textEnabled is false.
+		if ctx := w.platform.view.SendSuper(sel_inputContext); ctx != 0 {
+			ctx.Send(sel_discardMarkedText)
+			ctx.Send(sel_invalidateCharacterCoordinates)
+			ctx.Send(sel_deactivate)
+		}
 		w.platform.view.Send(sel_unmarkText)
 	} else {
 		w.platform.object.Send(sel_makeFirstResponder, w.platform.view)
+		if ctx := w.platform.view.Send(sel_inputContext); ctx != 0 {
+			if byte(cocoa.MsgSend0(w.platform.object, sel_isKeyWindow)) != 0 {
+				ctx.Send(sel_activate)
+			}
+			ctx.Send(sel_invalidateCharacterCoordinates)
+		}
 	}
 }
 
 func (w *Window) platformSetTextInputRect() {
-	w.platform.view.Send(sel_inputContext).Send(sel_invalidateCharacterCoordinates)
+	if ctx := w.platform.view.Send(sel_inputContext); ctx != 0 {
+		ctx.Send(sel_invalidateCharacterCoordinates)
+	}
+}
+
+// hasVisibleTextRect reports whether native text input is enabled and the
+// caret rectangle is non-empty and intersects the view's bounds. When false,
+// macOS hides cursor-anchored input indicators rather than placing them at a
+// stale or offscreen position.
+func (w *Window) hasVisibleTextRect() bool {
+	if !w.native.textEnabled {
+		return false
+	}
+	r := w.native.textRect
+	if r[2] <= 0 && r[3] <= 0 {
+		return false
+	}
+	bounds := cocoa.SendRect(w.platform.view, sel_bounds)
+	return r[0]+r[2] > 0 && r[0] < bounds.Size.Width && r[1]+r[3] > 0 && r[1] < bounds.Size.Height
 }
 
 // inputCharacters commits the characters of s, skipping the function-key

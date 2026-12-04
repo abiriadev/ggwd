@@ -615,11 +615,12 @@ func (u *UserInterface) updateFrame() error {
 			if isWaylandPlatform() {
 				present = present && w.canPresent()
 			}
-			// A window the app asked to keep hidden is a rendering target, not a window
-			// waiting to be shown: run its frames and skip the buffer swap alone. A window
-			// the OS hid (by occluding, iconifying, suspending, or awaiting a Wayland frame
-			// callback) skips the frame altogether without consuming its frame request.
-			render := present || !userVisible
+			// A window created hidden and still hidden is an offscreen rendering target:
+			// run its frames and skip the buffer swap alone. A visible window hidden at
+			// runtime or by the OS (occluded, iconified, suspended, or awaiting a Wayland
+			// frame callback) skips the frame altogether without consuming its frame request.
+			offscreenTarget := !w.settings.isInitWindowVisible() && !userVisible
+			render := present || offscreenTarget
 
 			sw, sh, e := w.updateWindow()
 			if e == nil {

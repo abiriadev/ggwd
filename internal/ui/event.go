@@ -83,6 +83,8 @@ type AppWindow interface {
 
 	// NativeHandle is the platform's window object: an NSWindow, an HWND or an X11 window.
 	NativeHandle() uintptr
+	// WaylandSurface is the window's wl_surface* on Wayland, or 0 elsewhere.
+	WaylandSurface() uintptr
 	SetTextInputEnabled(bool)
 	SetTextInputContext(before, after string)
 	SetTextInputRect(x, y, width, height float64)

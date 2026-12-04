@@ -94,6 +94,16 @@ func (u *UserInterface) runSingleThread(options *RunOptions, initMain func() err
 // initGraphicsOnMainThread initializes GLFW and creates the graphics driver. It must be called on
 // the main thread, once.
 func (u *UserInterface) initGraphicsOnMainThread(options *RunOptions) error {
+	if options != nil {
+		appID := options.WaylandAppID
+		if appID == "" {
+			appID = options.X11ClassName
+		}
+		if appID != "" {
+			setWaylandAppIDFunc(appID)
+		}
+	}
+
 	if err := u.ensureGLFWInit(); err != nil {
 		return err
 	}
@@ -111,6 +121,15 @@ func (u *UserInterface) initGraphicsOnMainThread(options *RunOptions) error {
 
 	if host.CurrentDriver().Library == host.GraphicsLibraryOpenGL {
 		if err := u.createGLContextWindow(); err != nil {
+			if canFallbackWaylandToX11Func() {
+				if fbErr := u.reinitGLFWForX11Fallback(); fbErr != nil {
+					return errors.Join(err, fbErr)
+				}
+				if retryErr := u.createGLContextWindow(); retryErr != nil {
+					return errors.Join(err, retryErr)
+				}
+				return nil
+			}
 			return err
 		}
 	}
@@ -321,6 +340,9 @@ func (u *glfwBackend) createWindowOnMainThread() error {
 	if err := u.registerWindowContentScaleCallback(); err != nil {
 		return err
 	}
+	if err := u.registerWindowRefreshCallback(); err != nil {
+		return err
+	}
 	if err := u.registerInputCallbacks(); err != nil {
 		return err
 	}
@@ -331,16 +353,26 @@ func (u *glfwBackend) createWindowOnMainThread() error {
 	return nil
 }
 
-// destroy closes the window and releases what it owns. It must be called on the main thread.
-func (u *glfwBackend) destroy() error {
+// disposeSurfaceSync synchronously disposes the window's presentation surface on the
+// loop goroutine (outside mainThread.Call) so the render thread finishes using the
+// native surface before the main thread destroys the window, avoiding deadlocks.
+func (u *glfwBackend) disposeSurfaceSync() error {
+	if u.surface == nil {
+		return nil
+	}
+	err := u.surface.DisposeSync()
+	u.surface = nil
+	u.context.setSurface(nil)
+	return err
+}
+
+// destroyWindowOnMainThread destroys the GLFW window and removes it from the UI state.
+// It must be called on the main thread after disposeSurfaceSync.
+func (u *glfwBackend) destroyWindowOnMainThread() error {
 	if u.closed {
 		return nil
 	}
 	u.closed = true
-	if u.surface != nil {
-		u.surface.Dispose()
-		u.surface = nil
-	}
 	if err := u.window.Destroy(); err != nil {
 		return err
 	}
@@ -397,16 +429,29 @@ func (u *UserInterface) pumpEvents() error {
 	if u.backgroundFrame.Load() {
 		return glfw.PollEvents()
 	}
+	waitingForFrameCallback := false
 	for _, w := range u.windows {
-		if w.context.wantsFrame() || !w.bufferOnceSwapped {
-			return glfw.PollEvents()
+		userVisible := w.userVisible.Load()
+		needsWork := w.context.wantsFrame() || (!w.bufferOnceSwapped && userVisible)
+		if !needsWork {
+			continue
 		}
+		if isWaylandPlatform() && userVisible && !w.canPresent() {
+			if w.isMapped() && !w.isSuspended() {
+				waitingForFrameCallback = true
+			}
+			continue
+		}
+		return glfw.PollEvents()
 	}
 	// A call on its way here sees waitingEvents and wakes the wait, or is seen here.
 	u.waitingEvents.Store(true)
 	defer u.waitingEvents.Store(false)
 	if u.pendingCalls.Load() > 0 {
 		return glfw.PollEvents()
+	}
+	if waitingForFrameCallback {
+		return glfw.WaitEventsTimeout(0.05)
 	}
 	return glfw.WaitEvents()
 }
@@ -470,7 +515,7 @@ func (u *glfwBackend) updateWindow() (screenWidth, screenHeight int, err error) 
 				}
 			}
 
-			if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+			if runtime.GOOS == "darwin" || runtime.GOOS == "windows" || isWaylandPlatform() {
 				return
 			}
 
@@ -492,7 +537,7 @@ func (u *glfwBackend) updateWindow() (screenWidth, screenHeight int, err error) 
 				err = e
 				return
 			}
-			s := m.DeviceScaleFactor()
+			s := u.windowDeviceScaleFactor(m)
 			newW, newH := windowSizeInGLFWPixels(u.windowWidthInDIP, u.windowHeightInDIP, s)
 
 			// Even though a framebuffer callback is not called, waitForFramebufferSizeCallback returns by timeout,
@@ -516,6 +561,7 @@ type windowFrame struct {
 	window            *glfwBackend
 	render            bool
 	present           bool
+	presented         bool
 	screenWidth       int
 	screenHeight      int
 	deviceScaleFactor float64
@@ -527,6 +573,7 @@ func (u *UserInterface) updateFrame() error {
 	var unfocused = true
 	var monitorChanged bool
 	var frames []windowFrame
+	var closing []*glfwBackend
 
 	var err error
 	if u.mainThread.Call(func() {
@@ -563,11 +610,16 @@ func (u *UserInterface) updateFrame() error {
 				err = e
 				return
 			}
-			present := shouldPresentFrame(visible == glfw.True && !occluded, w.bufferOnceSwapped, w.settings.isInitWindowVisible())
+			userVisible := w.userVisible.Load()
+			present := shouldPresentFrame(visible == glfw.True && !occluded, w.bufferOnceSwapped, userVisible)
+			if isWaylandPlatform() {
+				present = present && w.canPresent()
+			}
 			// A window the app asked to keep hidden is a rendering target, not a window
 			// waiting to be shown: run its frames and skip the buffer swap alone. A window
-			// the OS hid, by occluding or iconifying it, skips the frame altogether.
-			render := present || !w.settings.isInitWindowVisible()
+			// the OS hid (by occluding, iconifying, suspending, or awaiting a Wayland frame
+			// callback) skips the frame altogether without consuming its frame request.
+			render := present || !userVisible
 
 			sw, sh, e := w.updateWindow()
 			if e == nil {
@@ -584,10 +636,7 @@ func (u *UserInterface) updateFrame() error {
 				e = w.takeSnapshot()
 			}
 			if errors.Is(e, errWindowClosed) {
-				if e := w.destroy(); e != nil {
-					err = e
-					return
-				}
+				closing = append(closing, w)
 				continue
 			}
 			if e != nil {
@@ -598,6 +647,9 @@ func (u *UserInterface) updateFrame() error {
 			if e := w.updateSurfaceWindowState(); e != nil {
 				err = e
 				return
+			}
+			if isWaylandPlatform() && w.surface != nil {
+				w.surface.SetWindowState(host.WindowState{Hidden: !present})
 			}
 
 			m, e := w.currentMonitor()
@@ -622,6 +674,28 @@ func (u *UserInterface) updateFrame() error {
 		}
 	}); err != nil {
 		return err
+	}
+
+	// Two-phase window teardown: drain GPU surface disposal on the loop goroutine
+	// (outside mainThread.Call) before destroying the native window on the main thread.
+	if len(closing) > 0 {
+		for _, w := range closing {
+			if err := w.disposeSurfaceSync(); err != nil {
+				return err
+			}
+		}
+		var destroyErr error
+		u.mainThread.Call(func() {
+			for _, w := range closing {
+				if e := w.destroyWindowOnMainThread(); e != nil {
+					destroyErr = e
+					return
+				}
+			}
+		})
+		if destroyErr != nil {
+			return destroyErr
+		}
 	}
 
 	// Whether swapping buffers waits for the display can differ per monitor, e.g. when the monitors
@@ -664,7 +738,8 @@ func (u *UserInterface) updateFrame() error {
 	// The loop is paced for the fastest of the monitors it presents to, so that no window is
 	// held back by a slower monitor.
 	var refreshRate int
-	for _, f := range frames {
+	for i := range frames {
+		f := &frames[i]
 		// A frame that cannot be rendered keeps its request for a later iteration. So does one
 		// whose window the app resized while its events were dispatched: the size gathered for it
 		// is stale, and the frame would be drawn at the old size and use up the request.
@@ -676,6 +751,7 @@ func (u *UserInterface) updateFrame() error {
 			return err
 		}
 		if ran && f.present {
+			f.presented = true
 			needsSwapBuffers = true
 			refreshRate = max(refreshRate, f.refreshRate)
 		}
@@ -685,6 +761,9 @@ func (u *UserInterface) updateFrame() error {
 	}
 
 	for _, f := range frames {
+		if !f.presented {
+			continue
+		}
 		w := f.window
 		w.bufferOnceSwappedOnce.Do(func() {
 			u.mainThread.Call(func() {

@@ -17,6 +17,8 @@
 package ui
 
 import (
+	"image"
+
 	"github.com/ironpark/ggwd/internal/glfw"
 )
 
@@ -25,6 +27,9 @@ import (
 // focused window's X input context (XIC), which is 0 when no input method is
 // available or no window has the focus.
 func (u *UserInterface) X11InputContextOnMainThread() uintptr {
+	if isWayland() {
+		return 0
+	}
 	b := u.focusedWindow()
 	if b == nil {
 		return 0
@@ -36,16 +41,41 @@ func (u *UserInterface) X11InputContextOnMainThread() uintptr {
 	return ic
 }
 
-// ResetX11InputContextOnMainThread discards the composition the input method
-// holds for the focused window.
+// ResetInputContextOnMainThread discards the composition the input method
+// holds for the focused window on either X11 or Wayland.
 //
-// ResetX11InputContextOnMainThread must be called from the main thread.
-func (u *UserInterface) ResetX11InputContextOnMainThread() {
+// ResetInputContextOnMainThread must be called from the main thread.
+func (u *UserInterface) ResetInputContextOnMainThread() {
 	b := u.focusedWindow()
 	if b == nil {
 		return
 	}
 	_ = b.window.ResetInputContext()
+}
+
+// ResetX11InputContextOnMainThread discards the composition the input method
+// holds for the focused window.
+//
+// ResetX11InputContextOnMainThread must be called from the main thread.
+func (u *UserInterface) ResetX11InputContextOnMainThread() {
+	u.ResetInputContextOnMainThread()
+}
+
+// SetTextInputRectOnMainThread updates the focused window's IME cursor
+// rectangle in client native/GLFW pixels.
+//
+// SetTextInputRectOnMainThread must be called from the main thread.
+func (u *UserInterface) SetTextInputRectOnMainThread(bounds image.Rectangle) {
+	b := u.focusedWindow()
+	if b == nil {
+		return
+	}
+	b.window.SetTextInputRect(
+		float64(bounds.Min.X),
+		float64(bounds.Min.Y),
+		float64(bounds.Dx()),
+		float64(bounds.Dy()),
+	)
 }
 
 // SetX11TextInputHandlersOnMainThread registers the handlers the textinput

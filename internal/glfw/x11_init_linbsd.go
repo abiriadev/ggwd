@@ -1151,7 +1151,7 @@ func createCursorX11(image *Image, xhot, yhot int) _XID {
 	return cursor
 }
 
-func platformInit() error {
+func x11PlatformInit() error {
 	if err := initLibX11(); err != nil {
 		return err
 	}
@@ -1224,7 +1224,7 @@ func platformInit() error {
 	return nil
 }
 
-func platformTerminate() error {
+func x11PlatformTerminate() error {
 	if _glfw.platformWindow.helperWindowHandle != 0 {
 		if xGetSelectionOwner(_glfw.platformWindow.display, _glfw.platformWindow.CLIPBOARD) == _glfw.platformWindow.helperWindowHandle {
 			pushSelectionToManagerX11()

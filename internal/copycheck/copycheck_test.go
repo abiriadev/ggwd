@@ -30,10 +30,13 @@ var copied = []string{"thread", "winver"}
 
 // differ are the files changed on purpose: thread.go reports a misuse without ggfx's debug
 // package, and tells whether it is called on the thread (IsCurrent), which ggwd's
-// RunOnMainThread needs and thread_test.go tests.
+// RunOnMainThread needs and thread_test.go tests; ggfx trimmed winver to what DirectX calls,
+// while ggwd's Win32 GLFW bindings still use the older version checks.
 var differ = map[string]bool{
-	"thread/thread.go":      true,
-	"thread/thread_test.go": true,
+	"thread/thread.go":         true,
+	"thread/thread_test.go":    true,
+	"winver/api_windows.go":    true,
+	"winver/winver_windows.go": true,
 }
 
 // The copies import each other at ggwd's paths.

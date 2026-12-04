@@ -2776,3 +2776,5 @@ func (w *Window) pageHeight() float64 {
 	}
 	return logicalPageHeight(h, yscale)
 }
+
+func (w *Window) platformSetTextInputContext() {}

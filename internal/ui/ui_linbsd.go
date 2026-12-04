@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -28,6 +29,35 @@ import (
 	"github.com/ironpark/ggwd/internal/colormode"
 	"github.com/ironpark/ggwd/internal/glfw"
 )
+
+func init() {
+	isWaylandPlatformFunc = isWayland
+	setWaylandAppIDFunc = glfw.SetWaylandAppID
+	setForcedPlatformX11Func = func() {
+		glfw.SetForcedPlatform(glfw.PlatformX11)
+	}
+	canFallbackWaylandToX11Func = canFallbackWaylandToX11
+}
+
+func isWayland() bool {
+	return glfw.GetPlatform() == glfw.PlatformWayland
+}
+
+func isX11() bool {
+	return glfw.GetPlatform() == glfw.PlatformX11 && ensureX11()
+}
+
+func canFallbackWaylandToX11() bool {
+	return canFallbackWaylandToX11Env(isWayland(), os.Getenv("GGWD_PLATFORM"), os.Getenv("DISPLAY"))
+}
+
+func canFallbackWaylandToX11Env(wayland bool, ggwdPlatform, display string) bool {
+	if !wayland || display == "" {
+		return false
+	}
+	env := strings.ToLower(strings.TrimSpace(ggwdPlatform))
+	return env == "" || env == "auto"
+}
 
 func (u *UserInterface) initializePlatform() error {
 	return nil
@@ -78,6 +108,35 @@ func isGLXExtensionForGL2Available() bool {
 //
 // setOpenGLWindowHints must be called from the main thread.
 func (u *UserInterface) setOpenGLWindowHints() error {
+	if isWayland() {
+		// Wayland always uses EGL; never invoke glxinfo.
+		if err := glfw.WindowHint(glfw.ContextCreationAPI, glfw.EGLContextAPI); err != nil {
+			return err
+		}
+		if host.CurrentDriver().OpenGLES {
+			if err := glfw.WindowHint(glfw.ClientAPI, glfw.OpenGLESAPI); err != nil {
+				return err
+			}
+			if err := glfw.WindowHint(glfw.ContextVersionMajor, 3); err != nil {
+				return err
+			}
+			if err := glfw.WindowHint(glfw.ContextVersionMinor, 0); err != nil {
+				return err
+			}
+			return nil
+		}
+		if err := glfw.WindowHint(glfw.ClientAPI, glfw.OpenGLAPI); err != nil {
+			return err
+		}
+		if err := glfw.WindowHint(glfw.ContextVersionMajor, 3); err != nil {
+			return err
+		}
+		if err := glfw.WindowHint(glfw.ContextVersionMinor, 2); err != nil {
+			return err
+		}
+		return nil
+	}
+
 	if host.CurrentDriver().OpenGLES {
 		if err := glfw.WindowHint(glfw.ClientAPI, glfw.OpenGLESAPI); err != nil {
 			return err
@@ -126,8 +185,8 @@ func glfwMonitorSizeInGLFWPixels(m *glfw.Monitor) (int, int, error) {
 	// for ggwd's `(*Monitor).Size()` public API.
 	// Also at the moment we need this prior to switching to fullscreen, but that might be replaceable.
 	// So this function computes the ratio of physical per logical pixels.
-	if !ensureX11() {
-		// No X11 connection? Assume we're on pure Wayland then.
+	if !isX11() {
+		// Not running on X11 (e.g. Wayland or no libX11).
 		// GLFW/Wayland shouldn't be having this issue.
 		return physWidth, physHeight, nil
 	}
@@ -166,8 +225,8 @@ func (u *glfwBackend) adjustWindowPosition(x, y int, monitor *Monitor) (int, int
 func withAutoreleasePool(f func()) { f() }
 
 func initialMonitorByOS() (*Monitor, error) {
-	if !ensureX11() {
-		// Assume we're on pure Wayland then.
+	if !isX11() {
+		// Wayland does not expose global pointer coordinates.
 		return nil, nil
 	}
 
@@ -200,6 +259,16 @@ func monitorFromWindowByOS(w *glfw.Window) (*Monitor, error) {
 			}
 		}
 	}
+	if isWayland() {
+		if gm, err := w.GetCurrentMonitor(); err == nil && gm != nil {
+			for _, m := range mons {
+				if m.m == gm {
+					return m, nil
+				}
+			}
+		}
+		return nil, nil
+	}
 
 	wx, wy, err := w.GetPos()
 	if err != nil {
@@ -224,12 +293,33 @@ func monitorFromWindowByOS(w *glfw.Window) (*Monitor, error) {
 }
 
 func (u *glfwBackend) nativeWindow() (uintptr, error) {
+	if isWayland() {
+		// native.Handle preserves the X11 XID contract; Wayland pointers are exposed via native.WaylandSurface.
+		return 0, nil
+	}
 	return u.window.GetX11Window()
 }
 
 // surfaceTarget returns what a surface other than OpenGL's presents to:
-// the X11 display and window for Vulkan.
+// the Wayland display/surface or X11 display/window for Vulkan.
 func (u *glfwBackend) surfaceTarget() (host.SurfaceTarget, error) {
+	if isWayland() {
+		dpy, err := glfw.GetWaylandDisplay()
+		if err != nil {
+			return nil, err
+		}
+		if dpy == 0 {
+			return nil, errors.New("ui: Wayland display is not available")
+		}
+		surf, err := u.window.GetWaylandSurface()
+		if err != nil {
+			return nil, err
+		}
+		if surf == 0 {
+			return nil, errors.New("ui: Wayland surface is not available")
+		}
+		return host.WaylandSurface{Display: dpy, Surface: surf}, nil
+	}
 	dpy, err := glfw.GetX11Display()
 	if err != nil {
 		return nil, err
@@ -247,12 +337,21 @@ func (u *glfwBackend) surfaceTarget() (host.SurfaceTarget, error) {
 	return host.X11Window{Display: dpy, Window: win}, nil
 }
 
-// updateSurfaceWindowState does nothing: only Metal asks what the window is doing.
+// updateSurfaceWindowState tells the surface whether the window is hidden, unmapped,
+// suspended, or waiting for a Wayland frame callback so drivers skip presenting to it.
 func (u *glfwBackend) updateSurfaceWindowState() error {
+	if u.surface == nil || !isWayland() {
+		return nil
+	}
+	hidden := !u.window.IsMapped() || u.window.IsSuspended() || !u.window.CanPresent()
+	u.surface.SetWindowState(host.WindowState{Hidden: hidden})
 	return nil
 }
 
 func (u *glfwBackend) isWindowOccluded() (bool, error) {
+	if isWayland() {
+		return u.window.IsSuspended(), nil
+	}
 	// The tick rate doesn't drop for an occluded window on X11, so skipping the present is not
 	// needed to keep the app running. Occlusion is reported only as VisibilityNotify events,
 	// which a compositing manager suppresses by redirecting windows to offscreen storage.
@@ -305,8 +404,7 @@ func (u *glfwBackend) afterWindowCreation() error {
 
 // setWindowColorModeImpl must be called from the main thread.
 func (u *glfwBackend) setWindowColorModeImpl(mode colormode.ColorMode) error {
-	if !ensureX11() {
-		// Assume we're on pure Wayland then.
+	if !isX11() {
 		return nil
 	}
 
@@ -343,4 +441,55 @@ func (u *UserInterface) SetDockIcon(visible bool) {
 	if u.remote != nil {
 		u.remote.setDockIcon(visible)
 	}
+}
+
+func (u *UserInterface) currentPlatform() Platform {
+	switch glfw.GetPlatform() {
+	case glfw.PlatformWayland:
+		return PlatformWayland
+	case glfw.PlatformX11:
+		return PlatformX11
+	default:
+		return PlatformUnknown
+	}
+}
+
+func capabilitiesForPlatform(p glfw.Platform, serverDecorations bool) PlatformCapabilities {
+	if p == glfw.PlatformWayland {
+		return PlatformCapabilities{
+			WindowPosition:    false,
+			WindowIcon:        false,
+			GlobalFocus:       false,
+			CursorWarp:        false,
+			AlwaysOnTop:       false,
+			ServerDecorations: serverDecorations,
+		}
+	}
+	return PlatformCapabilities{
+		WindowPosition:    true,
+		WindowIcon:        true,
+		GlobalFocus:       true,
+		CursorWarp:        true,
+		AlwaysOnTop:       true,
+		ServerDecorations: true,
+	}
+}
+
+func (u *UserInterface) platformCapabilities() PlatformCapabilities {
+	return capabilitiesForPlatform(glfw.GetPlatform(), glfw.HasWaylandServerDecorations())
+}
+
+func (u *UserInterface) waylandDisplay() uintptr {
+	dpy, err := glfw.GetWaylandDisplay()
+	if err != nil {
+		return 0
+	}
+	return dpy
+}
+
+func (u *glfwBackend) waylandSurface() (uintptr, error) {
+	if u.window == nil {
+		return 0, nil
+	}
+	return u.window.GetWaylandSurface()
 }

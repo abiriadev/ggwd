@@ -538,7 +538,7 @@ func disableCursor(window *Window) error {
 	}
 
 	_glfw.platformWindow.disabledCursorWindow = window
-	xpos, ypos, err := window.platformGetCursorPos()
+	xpos, ypos, err := window.x11GetCursorPos()
 	if err != nil {
 		return err
 	}
@@ -560,7 +560,7 @@ func enableCursor(window *Window) error {
 
 	_glfw.platformWindow.disabledCursorWindow = nil
 	releaseCursor()
-	if err := window.platformSetCursorPos(_glfw.platformWindow.restoreCursorPosX,
+	if err := window.x11SetCursorPos(_glfw.platformWindow.restoreCursorPosX,
 		_glfw.platformWindow.restoreCursorPosY); err != nil {
 		return err
 	}
@@ -616,7 +616,7 @@ func createNativeWindow(window *Window, wndconfig *wndconfig, visual uintptr, de
 	_glfw.platformWindow.windowsByXID[window.platform.handle] = window
 
 	if !wndconfig.decorated {
-		if err := window.platformSetWindowDecorated(false); err != nil {
+		if err := window.x11SetWindowDecorated(false); err != nil {
 			return err
 		}
 	}
@@ -779,7 +779,7 @@ func createNativeWindow(window *Window, wndconfig *wndconfig, visual uintptr, de
 			_PropModeReplace, []_Atom{_GLFW_XDND_VERSION})
 	}
 
-	if err := window.platformSetWindowTitle(wndconfig.title); err != nil {
+	if err := window.x11SetWindowTitle(wndconfig.title); err != nil {
 		return err
 	}
 
@@ -793,11 +793,11 @@ func createNativeWindow(window *Window, wndconfig *wndconfig, visual uintptr, de
 	}
 
 	var err error
-	window.platform.xpos, window.platform.ypos, err = window.platformGetWindowPos()
+	window.platform.xpos, window.platform.ypos, err = window.x11GetWindowPos()
 	if err != nil {
 		return err
 	}
-	window.platform.width, window.platform.height, err = window.platformGetWindowSize()
+	window.platform.width, window.platform.height, err = window.x11GetWindowSize()
 	if err != nil {
 		return err
 	}
@@ -1113,8 +1113,8 @@ func acquireMonitor(window *Window) error {
 
 	if window.platform.overrideRedirect {
 		// Manually position the window over its monitor
-		xpos, ypos, _ := window.monitor.platformGetMonitorPos()
-		mode := window.monitor.platformGetVideoMode()
+		xpos, ypos, _ := window.monitor.x11GetMonitorPos()
+		mode := window.monitor.x11GetVideoMode()
 
 		xMoveResizeWindow(_glfw.platformWindow.display, window.platform.handle,
 			int32(xpos), int32(ypos), uint32(mode.Width), uint32(mode.Height))
@@ -1750,7 +1750,7 @@ func processEvent(event *_XEvent) error {
 		}
 
 		if window.monitor != nil && window.autoIconify {
-			window.platformIconifyWindow()
+			window.x11IconifyWindow()
 		}
 
 		window.inputWindowFocus(false)
@@ -1787,7 +1787,7 @@ func processEvent(event *_XEvent) error {
 				window.inputWindowIconify(iconified)
 			}
 		} else if event.xproperty().Atom == _glfw.platformWindow.NET_WM_STATE {
-			maximized := window.platformWindowMaximized()
+			maximized := window.x11WindowMaximized()
 			if window.platform.maximized != maximized {
 				window.platform.maximized = maximized
 				window.inputWindowMaximize(maximized)
@@ -1908,7 +1908,7 @@ func pushSelectionToManagerX11() {
 	}
 }
 
-func (w *Window) platformCreateWindow(wndconfig *wndconfig, ctxconfig *ctxconfig, fbconfig_ *fbconfig) error {
+func (w *Window) x11CreateWindow(wndconfig *wndconfig, ctxconfig *ctxconfig, fbconfig_ *fbconfig) error {
 	var visual uintptr
 	var depth int32
 
@@ -1969,13 +1969,13 @@ func (w *Window) platformCreateWindow(wndconfig *wndconfig, ctxconfig *ctxconfig
 	}
 
 	if wndconfig.mousePassthrough {
-		if err := w.platformSetWindowMousePassthrough(true); err != nil {
+		if err := w.x11SetWindowMousePassthrough(true); err != nil {
 			return err
 		}
 	}
 
 	if w.monitor != nil {
-		w.platformShowWindow()
+		w.x11ShowWindow()
 		updateWindowMode(w)
 		if err := acquireMonitor(w); err != nil {
 			return err
@@ -1988,9 +1988,9 @@ func (w *Window) platformCreateWindow(wndconfig *wndconfig, ctxconfig *ctxconfig
 		}
 	} else {
 		if wndconfig.visible {
-			w.platformShowWindow()
+			w.x11ShowWindow()
 			if wndconfig.focused {
-				if err := w.platformFocusWindow(); err != nil {
+				if err := w.x11FocusWindow(); err != nil {
 					return err
 				}
 			}
@@ -2027,7 +2027,7 @@ func (w *Window) signalFrameSyncCounter() {
 	xFlush(_glfw.platformWindow.display)
 }
 
-func (w *Window) platformDestroyWindow() error {
+func (w *Window) x11DestroyWindow() error {
 	if _glfw.platformWindow.disabledCursorWindow == w {
 		if err := enableCursor(w); err != nil {
 			return err
@@ -2070,7 +2070,7 @@ func (w *Window) platformDestroyWindow() error {
 	return nil
 }
 
-func (w *Window) platformSetWindowTitle(title string) error {
+func (w *Window) x11SetWindowTitle(title string) error {
 	xutf8SetWMProperties(_glfw.platformWindow.display,
 		w.platform.handle,
 		title, title,
@@ -2093,7 +2093,7 @@ func (w *Window) platformSetWindowTitle(title string) error {
 	return nil
 }
 
-func (w *Window) platformSetWindowIcon(images []*Image) error {
+func (w *Window) x11SetWindowIcon(images []*Image) error {
 	if len(images) > 0 {
 		var longCount int
 		for _, image := range images {
@@ -2134,7 +2134,7 @@ func (w *Window) platformSetWindowIcon(images []*Image) error {
 	return nil
 }
 
-func (w *Window) platformGetWindowPos() (xpos, ypos int, err error) {
+func (w *Window) x11GetWindowPos() (xpos, ypos int, err error) {
 	var dummy _XID
 	var x, y int32
 
@@ -2144,10 +2144,10 @@ func (w *Window) platformGetWindowPos() (xpos, ypos int, err error) {
 	return int(x), int(y), nil
 }
 
-func (w *Window) platformSetWindowPos(xpos, ypos int) error {
+func (w *Window) x11SetWindowPos(xpos, ypos int) error {
 	// HACK: Explicitly setting PPosition to any value causes some WMs, notably
 	//       Compiz and Metacity, to honor the position of unmapped windows
-	if !w.platformWindowVisible() {
+	if !w.x11WindowVisible() {
 		var supplied _Clong
 		hintsPtr := xAllocSizeHints()
 		hints := (*_XSizeHints)(unsafe.Pointer(hintsPtr))
@@ -2168,14 +2168,14 @@ func (w *Window) platformSetWindowPos(xpos, ypos int) error {
 	return nil
 }
 
-func (w *Window) platformGetWindowSize() (width, height int, err error) {
+func (w *Window) x11GetWindowSize() (width, height int, err error) {
 	var attribs _XWindowAttributes
 	xGetWindowAttributes(_glfw.platformWindow.display, w.platform.handle, &attribs)
 
 	return int(attribs.Width), int(attribs.Height), nil
 }
 
-func (w *Window) platformSetWindowSize(width, height int) error {
+func (w *Window) x11SetWindowSize(width, height int) error {
 	if w.monitor != nil {
 		if w.monitor.window == w {
 			if err := acquireMonitor(w); err != nil {
@@ -2194,8 +2194,8 @@ func (w *Window) platformSetWindowSize(width, height int) error {
 	return nil
 }
 
-func (w *Window) platformSetWindowSizeLimits(minwidth, minheight, maxwidth, maxheight int) error {
-	width, height, err := w.platformGetWindowSize()
+func (w *Window) x11SetWindowSizeLimits(minwidth, minheight, maxwidth, maxheight int) error {
+	width, height, err := w.x11GetWindowSize()
 	if err != nil {
 		return err
 	}
@@ -2204,8 +2204,8 @@ func (w *Window) platformSetWindowSizeLimits(minwidth, minheight, maxwidth, maxh
 	return nil
 }
 
-func (w *Window) platformSetWindowAspectRatio(numer, denom int) error {
-	width, height, err := w.platformGetWindowSize()
+func (w *Window) x11SetWindowAspectRatio(numer, denom int) error {
+	width, height, err := w.x11GetWindowSize()
 	if err != nil {
 		return err
 	}
@@ -2214,11 +2214,11 @@ func (w *Window) platformSetWindowAspectRatio(numer, denom int) error {
 	return nil
 }
 
-func (w *Window) platformGetFramebufferSize() (width, height int, err error) {
-	return w.platformGetWindowSize()
+func (w *Window) x11GetFramebufferSize() (width, height int, err error) {
+	return w.x11GetWindowSize()
 }
 
-func (w *Window) platformGetWindowFrameSize() (left, top, right, bottom int, err error) {
+func (w *Window) x11GetWindowFrameSize() (left, top, right, bottom int, err error) {
 	if w.monitor != nil || !w.decorated {
 		return 0, 0, 0, 0, nil
 	}
@@ -2227,7 +2227,7 @@ func (w *Window) platformGetWindowFrameSize() (left, top, right, bottom int, err
 		return 0, 0, 0, 0, nil
 	}
 
-	if !w.platformWindowVisible() && _glfw.platformWindow.NET_REQUEST_FRAME_EXTENTS != 0 {
+	if !w.x11WindowVisible() && _glfw.platformWindow.NET_REQUEST_FRAME_EXTENTS != 0 {
 		var event _XEvent
 		timeout := 0.5
 
@@ -2273,7 +2273,7 @@ func (w *Window) platformGetWindowFrameSize() (left, top, right, bottom int, err
 	return left, top, right, bottom, nil
 }
 
-func (w *Window) platformGetWindowContentScale() (xscale, yscale float32, err error) {
+func (w *Window) x11GetWindowContentScale() (xscale, yscale float32, err error) {
 	xscale, yscale = _glfw.platformWindow.contentScaleX, _glfw.platformWindow.contentScaleY
 	if xscale <= 0 {
 		xscale = 1
@@ -2284,7 +2284,7 @@ func (w *Window) platformGetWindowContentScale() (xscale, yscale float32, err er
 	return xscale, yscale, nil
 }
 
-func (w *Window) platformIconifyWindow() {
+func (w *Window) x11IconifyWindow() {
 	if w.platform.overrideRedirect {
 		// Override-redirect windows cannot be iconified or restored, as those
 		// tasks are performed by the window manager
@@ -2295,17 +2295,17 @@ func (w *Window) platformIconifyWindow() {
 	xFlush(_glfw.platformWindow.display)
 }
 
-func (w *Window) platformRestoreWindow() {
+func (w *Window) x11RestoreWindow() {
 	if w.platform.overrideRedirect {
 		// Override-redirect windows cannot be iconified or restored, as those
 		// tasks are performed by the window manager
 		return
 	}
 
-	if w.platformWindowIconified() {
+	if w.x11WindowIconified() {
 		xMapWindow(_glfw.platformWindow.display, w.platform.handle)
 		waitForVisibilityNotify(w)
-	} else if w.platformWindowVisible() {
+	} else if w.x11WindowVisible() {
 		if _glfw.platformWindow.NET_WM_STATE != 0 &&
 			_glfw.platformWindow.NET_WM_STATE_MAXIMIZED_VERT != 0 &&
 			_glfw.platformWindow.NET_WM_STATE_MAXIMIZED_HORZ != 0 {
@@ -2321,14 +2321,14 @@ func (w *Window) platformRestoreWindow() {
 	xFlush(_glfw.platformWindow.display)
 }
 
-func (w *Window) platformMaximizeWindow() error {
+func (w *Window) x11MaximizeWindow() error {
 	if _glfw.platformWindow.NET_WM_STATE == 0 ||
 		_glfw.platformWindow.NET_WM_STATE_MAXIMIZED_VERT == 0 ||
 		_glfw.platformWindow.NET_WM_STATE_MAXIMIZED_HORZ == 0 {
 		return nil
 	}
 
-	if w.platformWindowVisible() {
+	if w.x11WindowVisible() {
 		sendEventToWM(w,
 			_glfw.platformWindow.NET_WM_STATE,
 			_NET_WM_STATE_ADD,
@@ -2378,8 +2378,8 @@ func (w *Window) platformMaximizeWindow() error {
 	return nil
 }
 
-func (w *Window) platformShowWindow() {
-	if w.platformWindowVisible() {
+func (w *Window) x11ShowWindow() {
+	if w.x11WindowVisible() {
 		return
 	}
 
@@ -2387,12 +2387,12 @@ func (w *Window) platformShowWindow() {
 	waitForVisibilityNotify(w)
 }
 
-func (w *Window) platformHideWindow() {
+func (w *Window) x11HideWindow() {
 	xUnmapWindow(_glfw.platformWindow.display, w.platform.handle)
 	xFlush(_glfw.platformWindow.display)
 }
 
-func (w *Window) platformRequestWindowAttention() {
+func (w *Window) x11RequestWindowAttention() {
 	if _glfw.platformWindow.NET_WM_STATE == 0 || _glfw.platformWindow.NET_WM_STATE_DEMANDS_ATTENTION == 0 {
 		return
 	}
@@ -2404,10 +2404,10 @@ func (w *Window) platformRequestWindowAttention() {
 		0, 1, 0)
 }
 
-func (w *Window) platformFocusWindow() error {
+func (w *Window) x11FocusWindow() error {
 	if _glfw.platformWindow.NET_ACTIVE_WINDOW != 0 {
 		sendEventToWM(w, _glfw.platformWindow.NET_ACTIVE_WINDOW, 1, 0, 0, 0, 0)
-	} else if w.platformWindowVisible() {
+	} else if w.x11WindowVisible() {
 		xRaiseWindow(_glfw.platformWindow.display, w.platform.handle)
 		xSetInputFocus(_glfw.platformWindow.display, w.platform.handle, _RevertToParent, _CurrentTime)
 	}
@@ -2416,7 +2416,7 @@ func (w *Window) platformFocusWindow() error {
 	return nil
 }
 
-func (w *Window) platformSetWindowMonitor(monitor *Monitor, xpos, ypos, width, height, refreshRate int) error {
+func (w *Window) x11SetWindowMonitor(monitor *Monitor, xpos, ypos, width, height, refreshRate int) error {
 	if w.monitor == monitor {
 		if monitor != nil {
 			if monitor.window == w {
@@ -2438,10 +2438,10 @@ func (w *Window) platformSetWindowMonitor(monitor *Monitor, xpos, ypos, width, h
 	}
 
 	if w.monitor != nil {
-		if err := w.platformSetWindowDecorated(w.decorated); err != nil {
+		if err := w.x11SetWindowDecorated(w.decorated); err != nil {
 			return err
 		}
-		if err := w.platformSetWindowFloating(w.floating); err != nil {
+		if err := w.x11SetWindowFloating(w.floating); err != nil {
 			return err
 		}
 		releaseMonitor(w)
@@ -2451,7 +2451,7 @@ func (w *Window) platformSetWindowMonitor(monitor *Monitor, xpos, ypos, width, h
 	updateNormalHints(w, width, height)
 
 	if w.monitor != nil {
-		if !w.platformWindowVisible() {
+		if !w.x11WindowVisible() {
 			xMapRaised(_glfw.platformWindow.display, w.platform.handle)
 			waitForVisibilityNotify(w)
 		}
@@ -2470,7 +2470,7 @@ func (w *Window) platformSetWindowMonitor(monitor *Monitor, xpos, ypos, width, h
 	return nil
 }
 
-func (w *Window) platformWindowFocused() bool {
+func (w *Window) x11WindowFocused() bool {
 	var focused _XID
 	var state int32
 
@@ -2478,17 +2478,17 @@ func (w *Window) platformWindowFocused() bool {
 	return w.platform.handle == focused
 }
 
-func (w *Window) platformWindowIconified() bool {
+func (w *Window) x11WindowIconified() bool {
 	return getWindowState(w) == _IconicState
 }
 
-func (w *Window) platformWindowVisible() bool {
+func (w *Window) x11WindowVisible() bool {
 	var wa _XWindowAttributes
 	xGetWindowAttributes(_glfw.platformWindow.display, w.platform.handle, &wa)
 	return wa.MapState == _IsViewable
 }
 
-func (w *Window) platformWindowMaximized() bool {
+func (w *Window) x11WindowMaximized() bool {
 	if _glfw.platformWindow.NET_WM_STATE == 0 ||
 		_glfw.platformWindow.NET_WM_STATE_MAXIMIZED_VERT == 0 ||
 		_glfw.platformWindow.NET_WM_STATE_MAXIMIZED_HORZ == 0 {
@@ -2518,7 +2518,7 @@ func (w *Window) platformWindowMaximized() bool {
 	return maximized
 }
 
-func (w *Window) platformWindowHovered() (bool, error) {
+func (w *Window) x11WindowHovered() (bool, error) {
 	window := _glfw.platformWindow.root
 	for window != 0 {
 		var root, child _XID
@@ -2547,7 +2547,7 @@ func (w *Window) platformWindowHovered() (bool, error) {
 	return false, nil
 }
 
-func (w *Window) platformFramebufferTransparent() bool {
+func (w *Window) x11FramebufferTransparent() bool {
 	if !w.platform.transparent {
 		return false
 	}
@@ -2555,8 +2555,8 @@ func (w *Window) platformFramebufferTransparent() bool {
 	return xGetSelectionOwner(_glfw.platformWindow.display, _glfw.platformWindow.NET_WM_CM_Sx) != _None
 }
 
-func (w *Window) platformSetWindowResizable(enabled bool) error {
-	width, height, err := w.platformGetWindowSize()
+func (w *Window) x11SetWindowResizable(enabled bool) error {
+	width, height, err := w.x11GetWindowSize()
 	if err != nil {
 		return err
 	}
@@ -2564,17 +2564,17 @@ func (w *Window) platformSetWindowResizable(enabled bool) error {
 	return nil
 }
 
-func (w *Window) platformSetWindowDecorated(enabled bool) error {
+func (w *Window) x11SetWindowDecorated(enabled bool) error {
 	updateWindowHints(w)
 	return nil
 }
 
-func (w *Window) platformSetWindowFloating(enabled bool) error {
+func (w *Window) x11SetWindowFloating(enabled bool) error {
 	if _glfw.platformWindow.NET_WM_STATE == 0 || _glfw.platformWindow.NET_WM_STATE_ABOVE == 0 {
 		return nil
 	}
 
-	if w.platformWindowVisible() {
+	if w.x11WindowVisible() {
 		action := _NET_WM_STATE_REMOVE
 		if enabled {
 			action = _NET_WM_STATE_ADD
@@ -2637,7 +2637,7 @@ func (w *Window) platformSetWindowFloating(enabled bool) error {
 	return nil
 }
 
-func (w *Window) platformSetWindowMousePassthrough(enabled bool) error {
+func (w *Window) x11SetWindowMousePassthrough(enabled bool) error {
 	if !_glfw.platformWindow.xshape.available {
 		return nil
 	}
@@ -2654,7 +2654,7 @@ func (w *Window) platformSetWindowMousePassthrough(enabled bool) error {
 	return nil
 }
 
-func (w *Window) platformGetWindowOpacity() (float32, error) {
+func (w *Window) x11GetWindowOpacity() (float32, error) {
 	opacity := float32(1)
 
 	if xGetSelectionOwner(_glfw.platformWindow.display, _glfw.platformWindow.NET_WM_CM_Sx) != 0 {
@@ -2676,14 +2676,14 @@ func (w *Window) platformGetWindowOpacity() (float32, error) {
 	return opacity, nil
 }
 
-func (w *Window) platformSetWindowOpacity(opacity float32) error {
+func (w *Window) x11SetWindowOpacity(opacity float32) error {
 	xChangePropertyGeneric(_glfw.platformWindow.display, w.platform.handle,
 		_glfw.platformWindow.NET_WM_WINDOW_OPACITY, _XA_CARDINAL,
 		_PropModeReplace, []_Culong{_Culong(0xffffffff * float64(opacity))})
 	return nil
 }
 
-func (w *Window) platformSetRawMouseMotion(enabled bool) error {
+func (w *Window) x11SetRawMouseMotion(enabled bool) error {
 	if !_glfw.platformWindow.xi.available {
 		return nil
 	}
@@ -2700,11 +2700,11 @@ func (w *Window) platformSetRawMouseMotion(enabled bool) error {
 	return nil
 }
 
-func platformRawMouseMotionSupported() bool {
+func x11RawMouseMotionSupported() bool {
 	return _glfw.platformWindow.xi.available
 }
 
-func platformPollEvents() error {
+func x11PollEvents() error {
 	drainEmptyEvents()
 
 	xPending(_glfw.platformWindow.display)
@@ -2718,7 +2718,7 @@ func platformPollEvents() error {
 	}
 
 	if window := _glfw.platformWindow.disabledCursorWindow; window != nil {
-		width, height, err := window.platformGetWindowSize()
+		width, height, err := window.x11GetWindowSize()
 		if err != nil {
 			return err
 		}
@@ -2727,7 +2727,7 @@ func platformPollEvents() error {
 		//       to avoid breaking glfwWaitEvents with MotionNotify
 		if window.platform.lastCursorPosX != width/2 ||
 			window.platform.lastCursorPosY != height/2 {
-			if err := window.platformSetCursorPos(float64(width/2), float64(height/2)); err != nil {
+			if err := window.x11SetCursorPos(float64(width/2), float64(height/2)); err != nil {
 				return err
 			}
 		}
@@ -2737,22 +2737,22 @@ func platformPollEvents() error {
 	return nil
 }
 
-func platformWaitEvents() error {
+func x11WaitEvents() error {
 	waitForAnyEvent(nil)
-	return platformPollEvents()
+	return x11PollEvents()
 }
 
-func platformWaitEventsTimeout(timeout float64) error {
+func x11WaitEventsTimeout(timeout float64) error {
 	waitForAnyEvent(&timeout)
-	return platformPollEvents()
+	return x11PollEvents()
 }
 
-func platformPostEmptyEvent() error {
+func x11PostEmptyEvent() error {
 	writeEmptyEvent()
 	return nil
 }
 
-func (w *Window) platformGetCursorPos() (xpos, ypos float64, err error) {
+func (w *Window) x11GetCursorPos() (xpos, ypos float64, err error) {
 	var root, child _XID
 	var rootX, rootY, childX, childY int32
 	var mask uint32
@@ -2765,7 +2765,7 @@ func (w *Window) platformGetCursorPos() (xpos, ypos float64, err error) {
 	return float64(childX), float64(childY), nil
 }
 
-func (w *Window) platformSetCursorPos(xpos, ypos float64) error {
+func (w *Window) x11SetCursorPos(xpos, ypos float64) error {
 	// Store the new position so it can be recognized later
 	w.platform.warpCursorPosX = int(xpos)
 	w.platform.warpCursorPosY = int(ypos)
@@ -2776,10 +2776,10 @@ func (w *Window) platformSetCursorPos(xpos, ypos float64) error {
 	return nil
 }
 
-func (w *Window) platformSetCursorMode(mode int) error {
-	if w.platformWindowFocused() {
+func (w *Window) x11SetCursorMode(mode int) error {
+	if w.x11WindowFocused() {
 		if mode == CursorDisabled {
-			xpos, ypos, err := w.platformGetCursorPos()
+			xpos, ypos, err := w.x11GetCursorPos()
 			if err != nil {
 				return err
 			}
@@ -2807,7 +2807,7 @@ func (w *Window) platformSetCursorMode(mode int) error {
 			_glfw.platformWindow.disabledCursorWindow = w
 		} else if _glfw.platformWindow.disabledCursorWindow == w {
 			_glfw.platformWindow.disabledCursorWindow = nil
-			if err := w.platformSetCursorPos(_glfw.platformWindow.restoreCursorPosX,
+			if err := w.x11SetCursorPos(_glfw.platformWindow.restoreCursorPosX,
 				_glfw.platformWindow.restoreCursorPosY); err != nil {
 				return err
 			}
@@ -2819,7 +2819,7 @@ func (w *Window) platformSetCursorMode(mode int) error {
 	return nil
 }
 
-func platformGetScancodeName(scancode int) (string, error) {
+func x11GetScancodeName(scancode int) (string, error) {
 	if !_glfw.platformWindow.xkb.available {
 		return "", nil
 	}
@@ -2848,11 +2848,11 @@ func platformGetScancodeName(scancode int) (string, error) {
 	return _glfw.platformWindow.keynames[key], nil
 }
 
-func platformGetKeyScancode(key Key) int {
+func x11GetKeyScancode(key Key) int {
 	return _glfw.platformWindow.scancodes[key]
 }
 
-func (c *Cursor) platformCreateCursor(img *image.NRGBA, xhot, yhot int) error {
+func (c *Cursor) x11CreateCursor(img *image.NRGBA, xhot, yhot int) error {
 	b := img.Bounds()
 	w := b.Dx()
 	h := b.Dy()
@@ -2874,7 +2874,7 @@ func (c *Cursor) platformCreateCursor(img *image.NRGBA, xhot, yhot int) error {
 	return nil
 }
 
-func (c *Cursor) platformCreateStandardCursor(shape StandardCursor) error {
+func (c *Cursor) x11CreateStandardCursor(shape StandardCursor) error {
 	// See GLFW 3.4 implementation.
 	if _glfw.platformWindow.xcursor.handle != 0 {
 		theme := _glfw.platformWindow.xcursor.GetTheme(_glfw.platformWindow.display)
@@ -2947,14 +2947,14 @@ func (c *Cursor) platformCreateStandardCursor(shape StandardCursor) error {
 	return nil
 }
 
-func (c *Cursor) platformDestroyCursor() error {
+func (c *Cursor) x11DestroyCursor() error {
 	if c.platform.handle != _None {
 		xFreeCursor(_glfw.platformWindow.display, c.platform.handle)
 	}
 	return nil
 }
 
-func (w *Window) platformSetCursor(cursor *Cursor) error {
+func (w *Window) x11SetCursor(cursor *Cursor) error {
 	if w.cursorMode == CursorNormal {
 		updateCursorImage(w)
 		xFlush(_glfw.platformWindow.display)
@@ -2962,7 +2962,7 @@ func (w *Window) platformSetCursor(cursor *Cursor) error {
 	return nil
 }
 
-func platformSetClipboardString(str string) error {
+func x11SetClipboardString(str string) error {
 	_glfw.platformWindow.clipboardString = str
 
 	xSetSelectionOwner(_glfw.platformWindow.display,
@@ -2977,6 +2977,6 @@ func platformSetClipboardString(str string) error {
 	return nil
 }
 
-func platformGetClipboardString() (string, error) {
+func x11GetClipboardString() (string, error) {
 	return getSelectionString(_glfw.platformWindow.CLIPBOARD)
 }

@@ -26,8 +26,18 @@ ggwd requires Go 1.27 or later, and so macOS 13 Ventura or later.
 
 - macOS: Cocoa, with Metal or OpenGL
 - Windows: Win32, with DirectX 11/12 or OpenGL
-- Linux, FreeBSD, NetBSD, OpenBSD: X11 through glfw (requires cgo), with OpenGL
+- Linux, FreeBSD, NetBSD: Wayland (`libwayland-client.so.0`) and X11 (`libX11.so.6`) in pure Go (`CGO_ENABLED=0` via `purego`), with OpenGL (EGL/GLX) or Vulkan (via ggfx Zig driver)
 - Browser: one canvas, with WebGL, via `GOOS=js GOARCH=wasm`
+
+### Linux / BSD display backend selection
+
+On Linux and BSD, `GGWD_PLATFORM` controls the display backend:
+
+- `auto` (default): uses Wayland automatically in pure Wayland sessions (`WAYLAND_DISPLAY` or `WAYLAND_SOCKET` set without `DISPLAY`), and X11 otherwise (with automatic fallback to X11 if Wayland initialization fails and `DISPLAY` is set).
+- `wayland`: forces the native Wayland backend (`xdg-shell`, `fractional-scale-v1`, `viewporter`, `zxdg-decoration-v1`, `zwp-text-input-v3`, `wl_data_device`, procedural CSD fallback).
+- `x11`: forces the X11 backend.
+
+Use `ggwd.Capabilities()` to query platform features (such as `WindowPosition`, `WindowIcon`, `GlobalFocus`, `CursorWarp`, `AlwaysOnTop`, and `ServerDecorations`) and `native.CurrentPlatform()` / `native.WaylandDisplay()` / `native.WaylandSurface(w)` for backend inspection. Set `RunOptions.Wayland.AppID` to configure the Wayland `xdg_toplevel` `app_id`.
 
 ## License
 

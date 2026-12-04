@@ -16,6 +16,23 @@ import (
 	"github.com/ebitengine/purego"
 )
 
+const (
+	_EGL_PLATFORM_WAYLAND_KHR = 0x31D8
+	_EGL_PRESENT_OPAQUE_EXT   = 0x31DF
+)
+
+// EGL 1.5 entry points whose attribute list uses EGLAttrib (pointer-sized,
+// uintptr) rather than EGLint (int32). Kept as package vars because
+// platformLibraryContextState is frozen in x11_platform_linbsd.go.
+var (
+	eglGetPlatformDisplay func(platform uint32, nativeDisplay uintptr, attribList *uintptr) uintptr
+)
+
+// wlLoadEGL lazily loads libwayland-egl.so.1.
+func wlLoadEGL() error {
+	return initLibWaylandEGL()
+}
+
 // getEGLErrorString returns a description of the specified EGL error.
 func getEGLErrorString(err int32) string {
 	switch err {
@@ -108,20 +125,22 @@ func chooseEGLConfig(ctxconfig *ctxconfig, fbconfig_ *fbconfig) (uintptr, error)
 			continue
 		}
 
-		// Only consider EGLConfigs with associated Visuals
-		visualID := getEGLConfigAttrib(n, _EGL_NATIVE_VISUAL_ID)
-		if visualID == 0 {
-			continue
-		}
+		if activePlatform == PlatformX11 {
+			// Only consider EGLConfigs with associated X11 Visuals
+			visualID := getEGLConfigAttrib(n, _EGL_NATIVE_VISUAL_ID)
+			if visualID == 0 {
+				continue
+			}
 
-		if fbconfig_.transparent {
-			var vi _XVisualInfo
-			vi.Visualid = _VisualID(visualID)
-			var count int32
-			visPtr := xGetVisualInfo(_glfw.platformWindow.display, _VisualIDMask, &vi, &count)
-			if visPtr != 0 {
-				u.transparent = isVisualTransparentX11((*_XVisualInfo)(unsafe.Pointer(visPtr)).Visual)
-				xFree(visPtr)
+			if fbconfig_.transparent {
+				var vi _XVisualInfo
+				vi.Visualid = _VisualID(visualID)
+				var count int32
+				visPtr := xGetVisualInfo(_glfw.platformWindow.display, _VisualIDMask, &vi, &count)
+				if visPtr != 0 {
+					u.transparent = isVisualTransparentX11((*_XVisualInfo)(unsafe.Pointer(visPtr)).Visual)
+					xFree(visPtr)
+				}
 			}
 		}
 
@@ -137,6 +156,10 @@ func chooseEGLConfig(ctxconfig *ctxconfig, fbconfig_ *fbconfig) (uintptr, error)
 		u.alphaBits = int(getEGLConfigAttrib(n, _EGL_ALPHA_SIZE))
 		u.depthBits = int(getEGLConfigAttrib(n, _EGL_DEPTH_SIZE))
 		u.stencilBits = int(getEGLConfigAttrib(n, _EGL_STENCIL_SIZE))
+
+		if activePlatform == PlatformWayland && fbconfig_.transparent {
+			u.transparent = u.alphaBits >= 8
+		}
 
 		u.samples = int(getEGLConfigAttrib(n, _EGL_SAMPLES))
 		u.doublebuffer = fbconfig_.doublebuffer
@@ -187,20 +210,55 @@ func swapBuffersEGL(window *Window) error {
 	if window != _glfw.currentContext {
 		return fmt.Errorf("glfw: egl: the context must be current on the calling thread when swapping buffers: %w", PlatformError)
 	}
-	egl.SwapBuffers(egl.display, window.context.platform.egl.surface)
-	window.signalFrameSyncCounter()
+	if activePlatform == PlatformWayland {
+		window.platform.wl.swapMu.Lock()
+		defer window.platform.wl.swapMu.Unlock()
+		if !window.wlCanPresentNow() || window.context.platform.egl.surface == _EGL_NO_SURFACE {
+			return nil
+		}
+		window.wlArmFrameCallback()
+		if !egl.SwapBuffers(egl.display, window.context.platform.egl.surface) {
+			return fmt.Errorf("glfw: egl: failed to swap buffers: %s: %w", getEGLErrorString(egl.GetError()), PlatformError)
+		}
+		return nil
+	}
+	if !egl.SwapBuffers(egl.display, window.context.platform.egl.surface) {
+		return fmt.Errorf("glfw: egl: failed to swap buffers: %s: %w", getEGLErrorString(egl.GetError()), PlatformError)
+	}
+	if activePlatform == PlatformX11 {
+		window.signalFrameSyncCounter()
+	}
 	return nil
 }
 
 func swapIntervalEGL(window *Window, interval int) error {
 	egl := &_glfw.platformContext.egl
-	egl.SwapInterval(egl.display, int32(interval))
+	if activePlatform == PlatformWayland {
+		// Force interval=0 on Wayland to avoid Mesa's internal wl_surface.frame
+		// FIFO blocking; presentation pacing is handled by ggwd's frame callback gate.
+		interval = 0
+	}
+	if !egl.SwapInterval(egl.display, int32(interval)) {
+		return fmt.Errorf("glfw: egl: failed to set swap interval: %s: %w", getEGLErrorString(egl.GetError()), PlatformError)
+	}
 	return nil
 }
 
 func extensionSupportedEGL(extension string) bool {
 	egl := &_glfw.platformContext.egl
 	extensions := goString(egl.QueryString(egl.display, _EGL_EXTENSIONS))
+	if len(extensions) == 0 {
+		return false
+	}
+	return slices.Contains(strings.Split(extensions, " "), extension)
+}
+
+func clientExtensionSupportedEGL(extension string) bool {
+	egl := &_glfw.platformContext.egl
+	if egl.QueryString == nil {
+		return false
+	}
+	extensions := goString(egl.QueryString(_EGL_NO_DISPLAY, _EGL_EXTENSIONS))
 	if len(extensions) == 0 {
 		return false
 	}
@@ -231,14 +289,22 @@ func destroyContextEGL(window *Window) error {
 		}
 	}
 
-	if window.context.platform.egl.surface != 0 {
+	if window.context.platform.egl.surface != _EGL_NO_SURFACE {
 		egl.DestroySurface(egl.display, window.context.platform.egl.surface)
 		window.context.platform.egl.surface = _EGL_NO_SURFACE
 	}
 
-	if window.context.platform.egl.handle != 0 {
+	if window.context.platform.egl.handle != _EGL_NO_CONTEXT {
 		egl.DestroyContext(egl.display, window.context.platform.egl.handle)
 		window.context.platform.egl.handle = _EGL_NO_CONTEXT
+	}
+
+	// Destroy wl_egl_window strictly AFTER eglDestroySurface and eglDestroyContext.
+	if activePlatform == PlatformWayland && window.platform.wl.eglWindow != 0 {
+		if wlEGLWindowDestroy != nil {
+			wlEGLWindowDestroy(window.platform.wl.eglWindow)
+		}
+		window.platform.wl.eglWindow = 0
 	}
 	return nil
 }
@@ -247,57 +313,96 @@ func destroyContextEGL(window *Window) error {
 func initEGL() error {
 	egl := &_glfw.platformContext.egl
 
-	if egl.handle != 0 {
+	if egl.display != _EGL_NO_DISPLAY {
 		return nil
 	}
 
-	sonames := []string{"libEGL.so.1", "libEGL.so"}
-	var soname string
-	for _, name := range sonames {
-		handle, err := purego.Dlopen(name, purego.RTLD_LAZY|purego.RTLD_GLOBAL)
-		if err == nil {
-			egl.handle = handle
-			soname = name
-			break
-		}
-	}
-
 	if egl.handle == 0 {
-		return fmt.Errorf("glfw: egl: library not found: %w", APIUnavailable)
-	}
-
-	egl.prefix = strings.HasPrefix(soname, "lib")
-
-	registerRequired := func(fptr any, name string) bool {
-		sym, err := purego.Dlsym(egl.handle, name)
-		if err != nil || sym == 0 {
-			return false
+		sonames := []string{"libEGL.so.1", "libEGL.so"}
+		var soname string
+		for _, name := range sonames {
+			handle, err := purego.Dlopen(name, purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+			if err == nil {
+				egl.handle = handle
+				soname = name
+				break
+			}
 		}
-		purego.RegisterFunc(fptr, sym)
-		return true
+
+		if egl.handle == 0 {
+			return fmt.Errorf("glfw: egl: library not found: %w", APIUnavailable)
+		}
+
+		egl.prefix = strings.HasPrefix(soname, "lib")
+
+		registerRequired := func(fptr any, name string) bool {
+			sym, err := purego.Dlsym(egl.handle, name)
+			if err != nil || sym == 0 {
+				return false
+			}
+			purego.RegisterFunc(fptr, sym)
+			return true
+		}
+
+		if !registerRequired(&egl.GetConfigAttrib, "eglGetConfigAttrib") ||
+			!registerRequired(&egl.GetConfigs, "eglGetConfigs") ||
+			!registerRequired(&egl.GetDisplay, "eglGetDisplay") ||
+			!registerRequired(&egl.GetError, "eglGetError") ||
+			!registerRequired(&egl.Initialize, "eglInitialize") ||
+			!registerRequired(&egl.Terminate, "eglTerminate") ||
+			!registerRequired(&egl.BindAPI, "eglBindAPI") ||
+			!registerRequired(&egl.CreateContext, "eglCreateContext") ||
+			!registerRequired(&egl.DestroySurface, "eglDestroySurface") ||
+			!registerRequired(&egl.DestroyContext, "eglDestroyContext") ||
+			!registerRequired(&egl.CreateWindowSurface, "eglCreateWindowSurface") ||
+			!registerRequired(&egl.MakeCurrent, "eglMakeCurrent") ||
+			!registerRequired(&egl.SwapBuffers, "eglSwapBuffers") ||
+			!registerRequired(&egl.SwapInterval, "eglSwapInterval") ||
+			!registerRequired(&egl.QueryString, "eglQueryString") ||
+			!registerRequired(&egl.GetProcAddress, "eglGetProcAddress") {
+			egl.handle = 0
+			terminateEGL()
+			return fmt.Errorf("glfw: egl: failed to load required entry points: %w", PlatformError)
+		}
+
+		// Optional EGL 1.5 and platform extension entry points.
+		registerOptional := func(fptr any, name string) {
+			if sym, err := purego.Dlsym(egl.handle, name); err == nil && sym != 0 {
+				purego.RegisterFunc(fptr, sym)
+				return
+			}
+			if sym := egl.GetProcAddress(name); sym != 0 {
+				purego.RegisterFunc(fptr, sym)
+			}
+		}
+		registerOptional(&eglGetPlatformDisplay, "eglGetPlatformDisplay")
+		registerOptional(&egl.GetPlatformDisplayEXT, "eglGetPlatformDisplayEXT")
+		registerOptional(&egl.CreatePlatformWindowSurfaceEXT, "eglCreatePlatformWindowSurfaceEXT")
 	}
 
-	if !registerRequired(&egl.GetConfigAttrib, "eglGetConfigAttrib") ||
-		!registerRequired(&egl.GetConfigs, "eglGetConfigs") ||
-		!registerRequired(&egl.GetDisplay, "eglGetDisplay") ||
-		!registerRequired(&egl.GetError, "eglGetError") ||
-		!registerRequired(&egl.Initialize, "eglInitialize") ||
-		!registerRequired(&egl.Terminate, "eglTerminate") ||
-		!registerRequired(&egl.BindAPI, "eglBindAPI") ||
-		!registerRequired(&egl.CreateContext, "eglCreateContext") ||
-		!registerRequired(&egl.DestroySurface, "eglDestroySurface") ||
-		!registerRequired(&egl.DestroyContext, "eglDestroyContext") ||
-		!registerRequired(&egl.CreateWindowSurface, "eglCreateWindowSurface") ||
-		!registerRequired(&egl.MakeCurrent, "eglMakeCurrent") ||
-		!registerRequired(&egl.SwapBuffers, "eglSwapBuffers") ||
-		!registerRequired(&egl.SwapInterval, "eglSwapInterval") ||
-		!registerRequired(&egl.QueryString, "eglQueryString") ||
-		!registerRequired(&egl.GetProcAddress, "eglGetProcAddress") {
-		terminateEGL()
-		return fmt.Errorf("glfw: egl: failed to load required entry points: %w", PlatformError)
+	egl.EXT_platform_base = clientExtensionSupportedEGL("EGL_EXT_platform_base")
+	egl.EXT_platform_wayland = clientExtensionSupportedEGL("EGL_EXT_platform_wayland") ||
+		clientExtensionSupportedEGL("EGL_KHR_platform_wayland")
+
+	if activePlatform == PlatformWayland {
+		wlDisp := _glfw.platformWindow.wl.display
+		if eglGetPlatformDisplay != nil {
+			// EGL 1.5: attrib_list is const EGLAttrib* (pointer-sized uintptr).
+			attribs := []uintptr{_EGL_NONE}
+			egl.display = eglGetPlatformDisplay(_EGL_PLATFORM_WAYLAND_KHR, wlDisp, &attribs[0])
+		}
+		if egl.display == _EGL_NO_DISPLAY && egl.EXT_platform_base && egl.GetPlatformDisplayEXT != nil {
+			// EGL_EXT_platform_base: attrib_list is const EGLint* (int32).
+			attribs := []int32{_EGL_NONE}
+			egl.display = egl.GetPlatformDisplayEXT(_EGL_PLATFORM_WAYLAND_KHR, wlDisp, &attribs[0])
+		}
+		if egl.display == _EGL_NO_DISPLAY {
+			egl.display = egl.GetDisplay(wlDisp)
+		}
+	} else {
+		egl.display = egl.GetDisplay(_glfw.platformWindow.display)
 	}
 
-	egl.display = egl.GetDisplay(_glfw.platformWindow.display)
 	if egl.display == _EGL_NO_DISPLAY {
 		err := fmt.Errorf("glfw: egl: failed to get EGL display: %s: %w", getEGLErrorString(egl.GetError()), APIUnavailable)
 		terminateEGL()
@@ -315,6 +420,7 @@ func initEGL() error {
 	egl.KHR_gl_colorspace = extensionSupportedEGL("EGL_KHR_gl_colorspace")
 	egl.KHR_get_all_proc_addresses = extensionSupportedEGL("EGL_KHR_get_all_proc_addresses")
 	egl.KHR_context_flush_control = extensionSupportedEGL("EGL_KHR_context_flush_control")
+	egl.KHR_surfaceless_context = extensionSupportedEGL("EGL_KHR_surfaceless_context")
 	egl.EXT_present_opaque = extensionSupportedEGL("EGL_EXT_present_opaque")
 
 	return nil
@@ -324,23 +430,31 @@ func initEGL() error {
 func terminateEGL() {
 	egl := &_glfw.platformContext.egl
 
-	if egl.display != 0 {
+	if egl.display != _EGL_NO_DISPLAY {
 		egl.Terminate(egl.display)
 		egl.display = _EGL_NO_DISPLAY
 	}
 
-	if egl.handle != 0 {
-		_ = purego.Dlclose(egl.handle)
-		egl.handle = 0
-	}
+	// NOTE: Never dlclose libEGL — Mesa/GL drivers register process-lifetime
+	// atexit/TLS hooks inside libEGL and its ICDs.
+	egl.KHR_surfaceless_context = false
+	egl.EXT_present_opaque = false
+	egl.EXT_platform_base = false
+	egl.EXT_platform_wayland = false
 }
 
 // createContextEGL creates the OpenGL or OpenGL ES context.
 func createContextEGL(window *Window, ctxconfig *ctxconfig, fbconfig *fbconfig) error {
 	egl := &_glfw.platformContext.egl
 
-	if egl.display == 0 {
+	if egl.display == _EGL_NO_DISPLAY {
 		return fmt.Errorf("glfw: egl: API not available: %w", APIUnavailable)
+	}
+
+	if activePlatform == PlatformWayland {
+		if err := wlLoadEGL(); err != nil {
+			return err
+		}
 	}
 
 	var share uintptr
@@ -441,25 +555,78 @@ func createContextEGL(window *Window, ctxconfig *ctxconfig, fbconfig *fbconfig) 
 	// in the remaining steps still releases it.
 	window.context.destroy = destroyContextEGL
 
-	// Set up attributes for surface creation
-	attribs = attribs[:0]
+	if activePlatform == PlatformWayland {
+		isHiddenHelper := !window.platform.wl.visible &&
+			window.platform.wl.logicalWidth <= 1 &&
+			window.platform.wl.logicalHeight <= 1 &&
+			ctxconfig.share == nil
 
-	if fbconfig.sRGB {
-		if egl.KHR_gl_colorspace {
-			setAttrib(_EGL_GL_COLORSPACE_KHR, _EGL_GL_COLORSPACE_SRGB_KHR)
+		if isHiddenHelper && egl.KHR_surfaceless_context {
+			window.context.platform.egl.surface = _EGL_NO_SURFACE
+		} else {
+			fbW := window.platform.wl.fbWidth
+			fbH := window.platform.wl.fbHeight
+			if isHiddenHelper {
+				fbW, fbH = 1, 1
+			}
+			if fbW < 1 {
+				fbW = 1
+			}
+			if fbH < 1 {
+				fbH = 1
+			}
+
+			eglWin := wlEGLWindowCreate(window.platform.wl.surface, int32(fbW), int32(fbH))
+			if eglWin == 0 {
+				return fmt.Errorf("glfw: egl: failed to create Wayland EGL window: %w", PlatformError)
+			}
+			window.platform.wl.eglWindow = eglWin
+
+			attribs = attribs[:0]
+			if fbconfig.sRGB && egl.KHR_gl_colorspace {
+				setAttrib(_EGL_GL_COLORSPACE_KHR, _EGL_GL_COLORSPACE_SRGB_KHR)
+			}
+			if !fbconfig.doublebuffer {
+				setAttrib(_EGL_RENDER_BUFFER, _EGL_SINGLE_BUFFER)
+			}
+			if !fbconfig.transparent && egl.EXT_present_opaque {
+				setAttrib(_EGL_PRESENT_OPAQUE_EXT, 1)
+			}
+			setAttrib(_EGL_NONE, _EGL_NONE)
+
+			if egl.EXT_platform_base && egl.CreatePlatformWindowSurfaceEXT != nil {
+				window.context.platform.egl.surface =
+					egl.CreatePlatformWindowSurfaceEXT(egl.display, config, eglWin, &attribs[0])
+			}
+			if window.context.platform.egl.surface == _EGL_NO_SURFACE {
+				window.context.platform.egl.surface =
+					egl.CreateWindowSurface(egl.display, config, _XID(eglWin), &attribs[0])
+			}
+			if window.context.platform.egl.surface == _EGL_NO_SURFACE {
+				return fmt.Errorf("glfw: egl: failed to create Wayland window surface: %s: %w", getEGLErrorString(egl.GetError()), PlatformError)
+			}
 		}
-	}
+	} else {
+		// Set up attributes for X11 surface creation
+		attribs = attribs[:0]
 
-	if !fbconfig.doublebuffer {
-		setAttrib(_EGL_RENDER_BUFFER, _EGL_SINGLE_BUFFER)
-	}
+		if fbconfig.sRGB {
+			if egl.KHR_gl_colorspace {
+				setAttrib(_EGL_GL_COLORSPACE_KHR, _EGL_GL_COLORSPACE_SRGB_KHR)
+			}
+		}
 
-	setAttrib(_EGL_NONE, _EGL_NONE)
+		if !fbconfig.doublebuffer {
+			setAttrib(_EGL_RENDER_BUFFER, _EGL_SINGLE_BUFFER)
+		}
 
-	window.context.platform.egl.surface =
-		egl.CreateWindowSurface(egl.display, config, window.platform.handle, &attribs[0])
-	if window.context.platform.egl.surface == _EGL_NO_SURFACE {
-		return fmt.Errorf("glfw: egl: failed to create window surface: %s: %w", getEGLErrorString(egl.GetError()), PlatformError)
+		setAttrib(_EGL_NONE, _EGL_NONE)
+
+		window.context.platform.egl.surface =
+			egl.CreateWindowSurface(egl.display, config, window.platform.handle, &attribs[0])
+		if window.context.platform.egl.surface == _EGL_NO_SURFACE {
+			return fmt.Errorf("glfw: egl: failed to create window surface: %s: %w", getEGLErrorString(egl.GetError()), PlatformError)
+		}
 	}
 
 	window.context.platform.egl.config = config

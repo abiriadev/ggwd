@@ -28,7 +28,7 @@ func Available() bool {
 	case "freebsd", "linux", "netbsd":
 		// A device without a display server, like a handheld running its
 		// applications on a framebuffer device, sets neither variable.
-		return os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
+		return os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" || os.Getenv("WAYLAND_SOCKET") != ""
 	}
 	return true
 }

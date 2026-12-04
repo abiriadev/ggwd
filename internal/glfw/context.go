@@ -20,6 +20,12 @@ import (
 	"github.com/ebitengine/purego"
 )
 
+var isWaylandBackend func() bool
+
+func isWayland() bool {
+	return isWaylandBackend != nil && isWaylandBackend()
+}
+
 func checkValidContextConfig(ctxconfig *ctxconfig) error {
 	if ctxconfig.source != NativeContextAPI &&
 		ctxconfig.source != EGLContextAPI &&
@@ -440,14 +446,16 @@ func (w *Window) refreshContextAttribs(ctxconfig *ctxconfig) (err error) {
 		}
 	}
 
-	// Clearing the front buffer to black to avoid garbage pixels left over from
-	// previous uses of our bit of VRAM
-	glClear := w.context.getProcAddress("glClear")
-	_, _, _ = purego.SyscallN(glClear, GL_COLOR_BUFFER_BIT)
+	if !isWayland() {
+		// Clearing the front buffer to black to avoid garbage pixels left over from
+		// previous uses of our bit of VRAM
+		glClear := w.context.getProcAddress("glClear")
+		_, _, _ = purego.SyscallN(glClear, GL_COLOR_BUFFER_BIT)
 
-	if w.doublebuffer {
-		if err := w.context.swapBuffers(w); err != nil {
-			return err
+		if w.doublebuffer {
+			if err := w.context.swapBuffers(w); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -512,6 +520,15 @@ func (w *Window) SwapInterval(interval int) error {
 		return err
 	}
 	return nil
+}
+
+// GetProcAddress returns the address of the named OpenGL or OpenGL ES entry
+// point for this window's context, or 0 if unavailable.
+func (w *Window) GetProcAddress(name string) uintptr {
+	if w == nil || w.context.getProcAddress == nil {
+		return 0
+	}
+	return w.context.getProcAddress(name)
 }
 
 func (w *Window) ExtensionSupported(extension string) (bool, error) {

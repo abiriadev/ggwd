@@ -26,9 +26,10 @@ import (
 // fixed-arity variadic XCreateIC call. platformTerminate is not called, as
 // its GLX/EGL termination is not implemented yet.
 func SmokeTestX11() error {
-	if err := platformInit(); err != nil {
+	if err := x11PlatformInit(); err != nil {
 		return err
 	}
+	activePlatform = PlatformX11
 
 	if _glfw.platformWindow.helperWindowHandle == 0 {
 		return fmt.Errorf("glfw: smoke: no helper window")

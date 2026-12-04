@@ -202,9 +202,8 @@ func (u *UserInterface) monitorDeviceScaleFactor() float64 {
 		if w == nil {
 			return
 		}
-		if m, err := w.currentMonitor(); err == nil && m != nil {
-			s = m.DeviceScaleFactor()
-		}
+		m, _ := w.currentMonitor()
+		s = w.windowDeviceScaleFactor(m)
 	})
 	return s
 }

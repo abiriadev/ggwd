@@ -1096,3 +1096,15 @@ func (u *UserInterface) runLoop(options *RunOptions, start func() error) error {
 
 // SetDockIcon does nothing: only macOS has a Dock.
 func (u *UserInterface) SetDockIcon(visible bool) {}
+
+func (u *UserInterface) currentPlatform() Platform {
+	return PlatformBrowser
+}
+
+func (u *UserInterface) platformCapabilities() PlatformCapabilities {
+	return PlatformCapabilities{}
+}
+
+func (u *UserInterface) waylandDisplay() uintptr {
+	return 0
+}

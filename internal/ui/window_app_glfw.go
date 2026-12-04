@@ -108,10 +108,8 @@ func (u *UserInterface) NewWindow(o *WindowOptions, handle any) (AppWindow, erro
 
 		// Tell the app the initial size, so that it has one path for sizes, unless creating the
 		// window already did.
-		s := 1.0
-		if m, e := b.currentMonitor(); e == nil && m != nil {
-			s = m.DeviceScaleFactor()
-		}
+		m, _ := b.currentMonitor()
+		s := b.windowDeviceScaleFactor(m)
 		if b.reportedWidth == 0 && b.reportedHeight == 0 {
 			b.reportedWidth, b.reportedHeight, b.reportedScale = b.windowWidthInDIP, b.windowHeightInDIP, s
 			u.pushEvent(ResizeEvent{Window: w, Width: float64(b.windowWidthInDIP), Height: float64(b.windowHeightInDIP), Scale: s})
@@ -387,11 +385,14 @@ func (w *appWindow) SetCursorMode(mode CursorMode) {
 }
 
 func (w *appWindow) DeviceScaleFactor() float64 {
-	m := w.Monitor()
-	if m == nil {
+	s := w.backend.state()
+	if s.scale > 0 {
+		return s.scale
+	}
+	if s.monitor == nil {
 		return 1
 	}
-	return m.DeviceScaleFactor()
+	return s.monitor.DeviceScaleFactor()
 }
 
 func (w *appWindow) Monitor() *Monitor {
@@ -400,6 +401,10 @@ func (w *appWindow) Monitor() *Monitor {
 
 func (w *appWindow) NativeHandle() uintptr {
 	return w.backend.state().nativeHandle
+}
+
+func (w *appWindow) WaylandSurface() uintptr {
+	return w.backend.state().waylandSurface
 }
 
 func (w *appWindow) Handle() any {
@@ -432,16 +437,18 @@ func (u *glfwBackend) call(f func() error) {
 
 // windowSnapshot is a window's state that the getters read. Its zero value is a closed window's.
 type windowSnapshot struct {
-	width, height int
-	x, y          int
-	visible       bool
-	focused       bool
-	minimized     bool
-	maximized     bool
-	fullscreen    bool
-	cursorMode    CursorMode
-	monitor       *Monitor
-	nativeHandle  uintptr
+	width, height  int
+	x, y           int
+	visible        bool
+	focused        bool
+	minimized      bool
+	maximized      bool
+	fullscreen     bool
+	cursorMode     CursorMode
+	monitor        *Monitor
+	scale          float64
+	nativeHandle   uintptr
+	waylandSurface uintptr
 }
 
 // state returns the window's state as of the last snapshot.
@@ -495,7 +502,11 @@ func (u *glfwBackend) takeSnapshot() error {
 	if s.monitor, err = u.currentMonitor(); err != nil {
 		return err
 	}
+	s.scale = u.windowDeviceScaleFactor(s.monitor)
 	if s.nativeHandle, err = u.nativeWindow(); err != nil {
+		return err
+	}
+	if s.waylandSurface, err = u.waylandSurface(); err != nil {
 		return err
 	}
 	u.snapshot.Store(&s)
@@ -511,9 +522,9 @@ func (u *glfwBackend) appWindow() AppWindow {
 // It must be called on the main thread.
 func (u *glfwBackend) cursorPositionInDIP(x, y float64) (float64, float64) {
 	m, err := u.currentMonitor()
-	if err != nil || m == nil {
-		return x, y
+	if err != nil {
+		m = nil
 	}
-	s := m.DeviceScaleFactor()
+	s := u.windowDeviceScaleFactor(m)
 	return dipFromGLFWPixel(x, s), dipFromGLFWPixel(y, s)
 }

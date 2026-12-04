@@ -20,8 +20,9 @@ ggwd renders with ggfx through `ggfx/host`, and nothing else of ggfx. A
 chain on Windows, the default framebuffer of a GL context, or the canvas in a
 browser. The renderer owns one device and any number of surfaces. A window
 creates its surface from what the platform has (`host.NSView`, `host.HWND`,
-`host.GLWindow`, `host.Canvas`), and a frame draws to `Frame.Screen(surface,
-w, h)` between `host.BeginFrame` and `Frame.End`.
+`host.X11Window`, `host.WaylandSurface`, `host.GLWindow`, `host.Canvas`), and a
+frame draws to `Frame.Screen(surface, w, h)` between `host.BeginFrame` and
+`Frame.End`.
 
 `host.Flush(present)` presents every surface whose screen image was drawn
 to since the previous flush. A surface that was not drawn is left alone, so a
@@ -117,6 +118,7 @@ type RunOptions struct {
     MacOS   MacOSOptions   // PressAndHold
     Windows WindowsOptions // SkipTaskbar
     X11     X11Options     // ClassName, InstanceName
+    Wayland WaylandOptions // AppID
     Browser BrowserOptions // Unfocused, Transparent, DisableHiDPI
 }
 
@@ -178,18 +180,30 @@ the position is where the window is in the desktop. On macOS that space is
 points from the main display's top-left corner, y down; on Windows the virtual
 screen's pixels divided by each monitor's own scale, which orders monitors of
 different scales as the desktop does but not to scale; on X11 the root window's
-pixels divided by the scale all monitors share. To put a window back where it
+pixels divided by the scale all monitors share; on Wayland the compositor owns
+window placement, so `Window.Position`/`SetPosition` are unsupported
+(`ggwd.Capabilities().WindowPosition == false`) while `Monitor.Position` and
+`Monitor.ID` come from `xdg-output-unstable-v1`. To put a window back where it
 was, save its monitor's `ID` and its position on it, and open it with
 `WindowOptions.Monitor` set to the monitor of that ID, if it is still among
 `AppendMonitors`: the window is made hidden, placed there and then shown, so it
 does not appear on another monitor first. `ID` is a display UUID on macOS, a
-device interface path on Windows, and a RandR output name on X11; it is empty in
-a browser and for a remote viewer's monitor.
+device interface path on Windows, a RandR output name on X11, and an
+`xdg_output` name on Wayland; it is empty in a browser and for a remote viewer's
+monitor.
+
+Use `ggwd.Capabilities()` to inspect platform window-management features
+(`WindowPosition`, `WindowIcon`, `GlobalFocus`, `CursorWarp`, `AlwaysOnTop`,
+`ServerDecorations`). On Linux/BSD, `GGWD_PLATFORM` selects between `auto`
+(default), `wayland`, and `x11`.
 
 The platform's side of a window is in package `native`, apart from the cross-platform API:
 
 ```go
-func native.Handle(w *Window) uintptr            // NSWindow* / HWND / X11 window
+func native.CurrentPlatform() Platform           // cocoa, win32, x11, wayland, browser, remote
+func native.Handle(w *Window) uintptr            // NSWindow* / HWND / X11 window (0 on Wayland)
+func native.WaylandDisplay() uintptr             // wl_display* on Wayland; 0 elsewhere
+func native.WaylandSurface(w *Window) uintptr    // wl_surface* on Wayland; 0 elsewhere
 func native.AccessibilityView(w *Window) uintptr // macOS NSView owned by ggwd; 0 elsewhere
 func native.SetAccessibilityHandlers(w *Window, children func() uintptr, hitTest func(x, y float64) uintptr)
 func native.SetGetObjectHandler(w *Window, f func(wparam, lparam uintptr) (uintptr, bool))
@@ -213,14 +227,14 @@ Events. Every event but `StartEvent`, `WakeEvent`, `SystemColorModeEvent` and
 | `ClosedEvent` | | the window closed; its last event, after which its methods do nothing |
 | `KeyEvent` | `Key`, `Pressed`, `Repeat bool`, `Modifiers Mods` | OS key repeat; modifiers captured at the event, before later releases |
 | `TextEvent` | `Text string`, `Replacement *TextRange`, `Passthrough bool` | committed text; `Replacement` is the UTF-8 byte range around the supplied context's caret that the text replaces, or nil |
-| `CompositionEvent` | `Text string`, `Start, End int`, `Done bool` | macOS, Windows and X11 marked text; selection is UTF-8 bytes within Text; Done ends the composition with empty Text |
+| `CompositionEvent` | `Text string`, `Start, End int`, `Done bool` | macOS, Windows, X11 and Wayland marked text; selection is UTF-8 bytes within Text; Done ends the composition with empty Text |
 | `MouseMoveEvent` | `X, Y float64`, `Modifiers Mods` | modifiers held as the cursor moved |
 | `MouseEnterEvent` | `Entered bool` | the cursor entered or left the client area |
 | `MouseButtonEvent` | `Button`, `Pressed`, `X, Y`, `Modifiers Mods` | modifiers held at the press, even one pressed while another window had the focus |
 | `ScrollEvent` | `X, Y float64`, `Modifiers Mods`, `Phase ScrollPhase` | in lines: a desktop wheel notch is one; the browser counts 20 DIP or the canvas's height a line |
 | `TouchEvent` | `ID TouchID`, `Phase`, `X, Y` | browser only for now |
 | `DropEvent` | `Files fs.FS` | |
-| `DragEvent` | `Phase DragPhase`, `X, Y float64`, `Files fs.FS` | macOS/Windows file drag entered, moved, exited or ended; Files can be nil |
+| `DragEvent` | `Phase DragPhase`, `X, Y float64`, `Files fs.FS` | macOS, Windows and Wayland file drag entered, moved, exited or ended; Files can be nil |
 
 Coordinates in input events are DIP relative to the window's client area;
 `FrameEvent.Screen` is in physical pixels and `Scale` converts between them.
@@ -249,7 +263,8 @@ selection and replacement ranges are converted from UTF-16 to UTF-8. Windows
 uses IMM composition/result messages and positions the native candidate panel.
 Committed result messages are handled once, without a duplicate WM_CHAR. X11
 gives the input context the window's key presses while text input is enabled
-and puts its spot location under the caret.
+and puts its spot location under the caret. Wayland uses `zwp_text_input_v3`
+to report preedit/commit text, surrounding text, and the cursor rectangle.
 
 macOS accessibility gets a lazily created, mouse-transparent NSView owned and
 destroyed by ggwd. SetAccessibilityHandlers supplies that view's children as an
@@ -262,10 +277,11 @@ Detach callbacks and retire bridge objects before closing their window.
 Unsupported platforms return zero for the view and ignore the
 accessibility/IME setters.
 
-File drags use Cocoa dragging callbacks and Windows IDropTarget, with one OLE
-registration per window, revoked during teardown. X11 and the browser retain
-DropEvent but do not emit pre-drop DragEvent. Native drag and composition
-callbacks request a frame when state changes; they do not add a polling loop.
+File drags use Cocoa dragging callbacks, Windows IDropTarget (with one OLE
+registration per window, revoked during teardown), and Wayland `wl_data_device`.
+X11 and the browser retain DropEvent but do not emit pre-drop DragEvent. Native
+drag and composition callbacks request a frame when state changes; they do not
+add a polling loop.
 Dialogs use the initiating window's native handle, obtained before entering
 RunOnMainThread.
 
@@ -294,7 +310,8 @@ handler takes the events with `Poller.Take` on `WakeEvent`.
   `Tick()` still advances once per loop iteration, and the before-update
   hooks run then, so `exp/textinput` keeps working when polled every frame.
 - No composition events in the browser yet. Its `exp/textinput` backend
-  remains available; macOS, Windows and X11 have per-window CompositionEvent.
+  remains available; macOS, Windows, X11 and Wayland have per-window
+  CompositionEvent.
 - One canvas on WebGL. DirectX runs several windows, but that was
   cross-compiled only.
 

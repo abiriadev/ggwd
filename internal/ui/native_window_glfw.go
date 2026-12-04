@@ -25,10 +25,8 @@ func (w *appWindow) SetTextInputEnabled(enabled bool) {
 
 func (w *appWindow) SetTextInputRect(x, y, width, height float64) {
 	w.withNativeWindow(func(n *glfw.Window) {
-		s := 1.0
-		if m, err := w.backend.currentMonitor(); err == nil && m != nil {
-			s = m.DeviceScaleFactor()
-		}
+		m, _ := w.backend.currentMonitor()
+		s := w.backend.windowDeviceScaleFactor(m)
 		n.SetTextInputRect(dipToGLFWPixel(x, s), dipToGLFWPixel(y, s), dipToGLFWPixel(width, s), dipToGLFWPixel(height, s))
 	})
 }

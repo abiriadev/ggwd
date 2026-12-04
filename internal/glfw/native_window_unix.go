@@ -9,7 +9,7 @@ func (w *Window) platformEnableDrag() error          { return nil }
 func (w *Window) platformAccessibilityView() uintptr { return 0 }
 func (w *Window) platformMouseDownEvent() uintptr    { return 0 }
 
-func (w *Window) platformCancelMousePress() {
+func (w *Window) x11CancelMousePress() {
 	if _glfw.platformWindow.display != 0 {
 		xUngrabPointer(_glfw.platformWindow.display, _CurrentTime)
 		xFlush(_glfw.platformWindow.display)

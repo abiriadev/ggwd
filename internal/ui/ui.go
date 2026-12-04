@@ -159,6 +159,59 @@ type RunOptions struct {
 	ApplePressAndHoldEnabled bool
 	X11ClassName             string
 	X11InstanceName          string
+	WaylandAppID             string
+}
+
+// Platform identifies the active display backend.
+type Platform int
+
+const (
+	PlatformUnknown Platform = iota
+	PlatformCocoa
+	PlatformWin32
+	PlatformX11
+	PlatformWayland
+	PlatformBrowser
+	PlatformRemote
+)
+
+// PlatformCapabilities describes window-management features supported by the
+// active display backend.
+type PlatformCapabilities struct {
+	WindowPosition    bool
+	WindowIcon        bool
+	GlobalFocus       bool
+	CursorWarp        bool
+	AlwaysOnTop       bool
+	ServerDecorations bool
+}
+
+func (u *UserInterface) CurrentPlatform() Platform {
+	if u.remote != nil {
+		return PlatformRemote
+	}
+	return u.currentPlatform()
+}
+
+func (u *UserInterface) Capabilities() PlatformCapabilities {
+	if u.remote != nil {
+		return PlatformCapabilities{
+			WindowPosition:    true,
+			WindowIcon:        true,
+			GlobalFocus:       true,
+			CursorWarp:        false,
+			AlwaysOnTop:       true,
+			ServerDecorations: true,
+		}
+	}
+	return u.platformCapabilities()
+}
+
+func (u *UserInterface) WaylandDisplay() uintptr {
+	if u.remote != nil {
+		return 0
+	}
+	return u.waylandDisplay()
 }
 
 // startApp records what RunApp was given, before either backend's loop starts.

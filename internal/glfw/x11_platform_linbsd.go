@@ -79,6 +79,9 @@ type platformWindowState struct {
 	// are accessed atomically.
 	syncValue     atomic.Uint64
 	syncRequested atomic.Bool
+
+	// Wayland backend window state (used when activePlatform == PlatformWayland).
+	wl wlWindowState
 }
 
 type platformMonitorState struct {
@@ -89,10 +92,16 @@ type platformMonitorState struct {
 	// Index of corresponding Xinerama screen, for EWMH full screen window
 	// placement
 	index int
+
+	// Wayland backend monitor state.
+	wl wlMonitorState
 }
 
 type platformCursorState struct {
 	handle _XID
+
+	// Wayland backend cursor state.
+	wl wlCursorState
 }
 
 type platformLibraryWindowState struct {
@@ -319,6 +328,9 @@ type platformLibraryWindowState struct {
 		SetCounter     func(display uintptr, counter _XID, value uint64) int32
 		DestroyCounter func(display uintptr, counter _XID) int32
 	}
+
+	// Wayland backend library state.
+	wl wlLibraryState
 }
 
 // platformContextState and platformLibraryContextState hold the GLX and EGL
@@ -389,23 +401,28 @@ type platformLibraryContextState struct {
 		KHR_gl_colorspace           bool
 		KHR_get_all_proc_addresses  bool
 		KHR_context_flush_control   bool
+		KHR_surfaceless_context     bool
 		EXT_present_opaque          bool
+		EXT_platform_base           bool
+		EXT_platform_wayland        bool
 
-		GetConfigAttrib     func(display uintptr, config uintptr, attribute int32, value *int32) bool
-		GetConfigs          func(display uintptr, configs *uintptr, configSize int32, numConfig *int32) bool
-		GetDisplay          func(displayID uintptr) uintptr
-		GetError            func() int32
-		Initialize          func(display uintptr, major, minor *int32) bool
-		Terminate           func(display uintptr) bool
-		BindAPI             func(api int32) bool
-		CreateContext       func(display uintptr, config uintptr, shareContext uintptr, attribList *int32) uintptr
-		DestroySurface      func(display uintptr, surface uintptr) bool
-		DestroyContext      func(display uintptr, ctx uintptr) bool
-		CreateWindowSurface func(display uintptr, config uintptr, win _XID, attribList *int32) uintptr
-		MakeCurrent         func(display uintptr, draw uintptr, read uintptr, ctx uintptr) bool
-		SwapBuffers         func(display uintptr, surface uintptr) bool
-		SwapInterval        func(display uintptr, interval int32) bool
-		QueryString         func(display uintptr, name int32) uintptr
-		GetProcAddress      func(procname string) uintptr
+		GetConfigAttrib                func(display uintptr, config uintptr, attribute int32, value *int32) bool
+		GetConfigs                     func(display uintptr, configs *uintptr, configSize int32, numConfig *int32) bool
+		GetDisplay                     func(displayID uintptr) uintptr
+		GetPlatformDisplayEXT          func(platform uint32, nativeDisplay uintptr, attribList *int32) uintptr
+		GetError                       func() int32
+		Initialize                     func(display uintptr, major, minor *int32) bool
+		Terminate                      func(display uintptr) bool
+		BindAPI                        func(api int32) bool
+		CreateContext                  func(display uintptr, config uintptr, shareContext uintptr, attribList *int32) uintptr
+		DestroySurface                 func(display uintptr, surface uintptr) bool
+		DestroyContext                 func(display uintptr, ctx uintptr) bool
+		CreateWindowSurface            func(display uintptr, config uintptr, win _XID, attribList *int32) uintptr
+		CreatePlatformWindowSurfaceEXT func(display uintptr, config uintptr, nativeWindow uintptr, attribList *int32) uintptr
+		MakeCurrent                    func(display uintptr, draw uintptr, read uintptr, ctx uintptr) bool
+		SwapBuffers                    func(display uintptr, surface uintptr) bool
+		SwapInterval                   func(display uintptr, interval int32) bool
+		QueryString                    func(display uintptr, name int32) uintptr
+		GetProcAddress                 func(procname string) uintptr
 	}
 }

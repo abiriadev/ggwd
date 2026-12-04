@@ -336,3 +336,26 @@ func (u *UserInterface) SetDockIcon(visible bool) {
 		u.remote.setDockIcon(visible)
 	}
 }
+
+func (u *UserInterface) currentPlatform() Platform {
+	return PlatformWin32
+}
+
+func (u *UserInterface) platformCapabilities() PlatformCapabilities {
+	return PlatformCapabilities{
+		WindowPosition:    true,
+		WindowIcon:        true,
+		GlobalFocus:       true,
+		CursorWarp:        true,
+		AlwaysOnTop:       true,
+		ServerDecorations: true,
+	}
+}
+
+func (u *UserInterface) waylandDisplay() uintptr {
+	return 0
+}
+
+func (u *glfwBackend) waylandSurface() (uintptr, error) {
+	return 0, nil
+}

@@ -16,8 +16,23 @@ func (w *Window) SetTrafficLights(x, y float64) {}
 // ResetTrafficLights does nothing: only macOS has traffic lights.
 func (w *Window) ResetTrafficLights() {}
 
-// StartDrag does nothing: only a Cocoa window's title bar can be hidden.
-func (w *Window) StartDrag() {}
+var (
+	platformStartDrag           func(w *Window)
+	platformTitlebarDoubleClick func(w *Window)
+)
 
-// TitlebarDoubleClick does nothing: only a Cocoa window's title bar can be hidden.
-func (w *Window) TitlebarDoubleClick() {}
+// StartDrag initiates an interactive window move on backends that support it
+// (Wayland xdg_toplevel.move). Elsewhere it does nothing.
+func (w *Window) StartDrag() {
+	if w != nil && platformStartDrag != nil {
+		platformStartDrag(w)
+	}
+}
+
+// TitlebarDoubleClick toggles maximize state on backends that support it
+// (Wayland). Elsewhere it does nothing.
+func (w *Window) TitlebarDoubleClick() {
+	if w != nil && platformTitlebarDoubleClick != nil {
+		platformTitlebarDoubleClick(w)
+	}
+}

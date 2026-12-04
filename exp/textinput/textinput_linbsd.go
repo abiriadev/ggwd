@@ -44,6 +44,7 @@ type textInputImpl struct {
 	discardNeeded atomic.Bool
 
 	spotX, spotY int
+	lastBounds   image.Rectangle
 	spotSet      bool
 }
 
@@ -108,8 +109,22 @@ func (t *textInputImpl) sendCommit(text string) {
 // there is something to update.
 func (t *textInputImpl) updateIMEState(bounds image.Rectangle) (discarded bool) {
 	bounds = caretBoundsInClientNativePixels(bounds)
-	x, y := bounds.Min.X, bounds.Max.Y
 	discard := t.discardNeeded.CompareAndSwap(true, false)
+	if ui.Get().CurrentPlatform() == ui.PlatformWayland {
+		if !discard && t.spotSet && bounds == t.lastBounds {
+			return false
+		}
+		t.lastBounds = bounds
+		t.spotSet = true
+		ggwd.RunOnMainThread(func() {
+			if discard {
+				ui.Get().ResetInputContextOnMainThread()
+			}
+			ui.Get().SetTextInputRectOnMainThread(bounds)
+		})
+		return discard
+	}
+	x, y := bounds.Min.X, bounds.Max.Y
 	if !discard && t.spotSet && x == t.spotX && y == t.spotY {
 		return false
 	}

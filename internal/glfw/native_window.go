@@ -110,6 +110,7 @@ func utf16ByteOffset(text string, offset int) int {
 
 func (w *Window) SetTextInputContext(before, after string) {
 	w.native.before, w.native.after = before, after
+	w.platformSetTextInputContext()
 }
 func (w *Window) SetTextCallback(f func(string, int, int, bool, bool)) { w.native.text = f }
 

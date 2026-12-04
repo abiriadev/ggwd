@@ -129,6 +129,10 @@ func (w *jsWindow) NativeHandle() uintptr {
 	return 0
 }
 
+func (w *jsWindow) WaylandSurface() uintptr {
+	return 0
+}
+
 func (w *jsWindow) Handle() any {
 	return w.handle
 }

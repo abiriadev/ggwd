@@ -217,7 +217,7 @@ func setVideoModeX11(monitor *Monitor, desired *VidMode) error {
 	if best == nil {
 		return nil
 	}
-	current := monitor.platformGetVideoMode()
+	current := monitor.x11GetVideoMode()
 	if current != nil && current.equals(best) {
 		return nil
 	}
@@ -316,11 +316,11 @@ func restoreVideoModeX11(monitor *Monitor) {
 // different names, and the same one keeps its name across restarts while it stays on that
 // connector and the driver names connectors the same. Without RandR the one monitor is the
 // screen's, named "Display".
-func (m *Monitor) platformGetMonitorID() string {
+func (m *Monitor) x11GetMonitorID() string {
 	return m.name
 }
 
-func (m *Monitor) platformGetMonitorPos() (xpos, ypos int, ok bool) {
+func (m *Monitor) x11GetMonitorPos() (xpos, ypos int, ok bool) {
 	if !_glfw.platformWindow.randr.available || _glfw.platformWindow.randr.monitorBroken {
 		return 0, 0, false
 	}
@@ -341,7 +341,7 @@ func (m *Monitor) platformGetMonitorPos() (xpos, ypos int, ok bool) {
 	return int(ci.X), int(ci.Y), true
 }
 
-func (m *Monitor) platformGetMonitorContentScale() (xscale, yscale float32, err error) {
+func (m *Monitor) x11GetMonitorContentScale() (xscale, yscale float32, err error) {
 	xscale, yscale = _glfw.platformWindow.contentScaleX, _glfw.platformWindow.contentScaleY
 	if xscale <= 0 {
 		xscale = 1
@@ -352,7 +352,7 @@ func (m *Monitor) platformGetMonitorContentScale() (xscale, yscale float32, err 
 	return xscale, yscale, nil
 }
 
-func (m *Monitor) platformGetMonitorWorkarea() (xpos, ypos, width, height int) {
+func (m *Monitor) x11GetMonitorWorkarea() (xpos, ypos, width, height int) {
 	display := _glfw.platformWindow.display
 
 	var areaX, areaY, areaWidth, areaHeight int32
@@ -442,11 +442,11 @@ func (m *Monitor) platformGetMonitorWorkarea() (xpos, ypos, width, height int) {
 	return int(areaX), int(areaY), int(areaWidth), int(areaHeight)
 }
 
-func (m *Monitor) platformAppendVideoModes(monitors []*VidMode) ([]*VidMode, error) {
+func (m *Monitor) x11AppendVideoModes(monitors []*VidMode) ([]*VidMode, error) {
 	result := monitors
 
 	if !_glfw.platformWindow.randr.available || _glfw.platformWindow.randr.monitorBroken {
-		return append(result, m.platformGetVideoMode()), nil
+		return append(result, m.x11GetVideoMode()), nil
 	}
 
 	display := _glfw.platformWindow.display
@@ -498,7 +498,7 @@ func (m *Monitor) platformAppendVideoModes(monitors []*VidMode) ([]*VidMode, err
 	return result, nil
 }
 
-func (m *Monitor) platformGetVideoMode() *VidMode {
+func (m *Monitor) x11GetVideoMode() *VidMode {
 	display := _glfw.platformWindow.display
 
 	var mode VidMode

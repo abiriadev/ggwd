@@ -2274,3 +2274,5 @@ func scrollPhase(phase, momentum uint) ScrollPhase {
 	}
 	return ScrollPhaseNone
 }
+
+func (w *Window) platformSetTextInputContext() {}

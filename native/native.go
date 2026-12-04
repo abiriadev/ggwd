@@ -20,8 +20,72 @@ package native
 
 import (
 	"github.com/ironpark/ggwd"
+	"github.com/ironpark/ggwd/internal/ui"
 	"github.com/ironpark/ggwd/internal/windowbridge"
 )
+
+// Platform identifies the active display backend.
+type Platform int
+
+const (
+	PlatformUnknown Platform = iota
+	PlatformCocoa
+	PlatformWin32
+	PlatformX11
+	PlatformWayland
+	PlatformBrowser
+	PlatformRemote
+)
+
+// String returns a human-readable name for the platform.
+func (p Platform) String() string {
+	switch p {
+	case PlatformCocoa:
+		return "cocoa"
+	case PlatformWin32:
+		return "win32"
+	case PlatformX11:
+		return "x11"
+	case PlatformWayland:
+		return "wayland"
+	case PlatformBrowser:
+		return "browser"
+	case PlatformRemote:
+		return "remote"
+	default:
+		return "unknown"
+	}
+}
+
+// CurrentPlatform returns the active display backend.
+func CurrentPlatform() Platform {
+	switch ui.Get().CurrentPlatform() {
+	case ui.PlatformCocoa:
+		return PlatformCocoa
+	case ui.PlatformWin32:
+		return PlatformWin32
+	case ui.PlatformX11:
+		return PlatformX11
+	case ui.PlatformWayland:
+		return PlatformWayland
+	case ui.PlatformBrowser:
+		return PlatformBrowser
+	case ui.PlatformRemote:
+		return PlatformRemote
+	default:
+		return PlatformUnknown
+	}
+}
+
+// WaylandDisplay returns the active wl_display* pointer on Wayland, or 0 elsewhere.
+func WaylandDisplay() uintptr {
+	return ui.Get().WaylandDisplay()
+}
+
+// WaylandSurface returns the window's wl_surface* pointer on Wayland, or 0 elsewhere.
+func WaylandSurface(w *ggwd.Window) uintptr {
+	return windowbridge.UI(w).WaylandSurface()
+}
 
 // Handle returns the platform's window object: an NSWindow on macOS, an HWND on Windows, an X11
 // window on Linux. It runs on the main thread.

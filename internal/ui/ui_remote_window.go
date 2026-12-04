@@ -319,6 +319,7 @@ func (w *remoteWindow) SetHandle(handle any) { w.handle = handle }
 
 // There is no local native window in remote mode, so no native handle and no local accessibility tree.
 func (w *remoteWindow) NativeHandle() uintptr      { return 0 }
+func (w *remoteWindow) WaylandSurface() uintptr    { return 0 }
 func (w *remoteWindow) AccessibilityView() uintptr { return 0 }
 func (w *remoteWindow) SetAccessibilityHandlers(children func() uintptr, hitTest func(x, y float64) uintptr) {
 }

@@ -66,6 +66,9 @@ type RunOptions struct {
 	// X11 are the options of X11, ignored elsewhere.
 	X11 X11Options
 
+	// Wayland are the options of Wayland, ignored elsewhere.
+	Wayland WaylandOptions
+
 	// Browser are the options of the browser, which has one canvas rather than windows.
 	Browser BrowserOptions
 }
@@ -98,6 +101,12 @@ type X11Options struct {
 	// InstanceName is an instance name in the ICCCM WM_CLASS window property. The default is
 	// the executable's name.
 	InstanceName string
+}
+
+// WaylandOptions are the options of Wayland.
+type WaylandOptions struct {
+	// AppID is the xdg_toplevel app_id. When empty, X11.ClassName or the executable name is used.
+	AppID string
 }
 
 // BrowserOptions are the options of the browser. They are read at initialization, before the
@@ -137,6 +146,7 @@ func toUIRunOptions(options *RunOptions) *ui.RunOptions {
 		ApplePressAndHoldEnabled: options.MacOS.PressAndHold,
 		X11ClassName:             options.X11.ClassName,
 		X11InstanceName:          options.X11.InstanceName,
+		WaylandAppID:             options.Wayland.AppID,
 	}
 	if o.X11InstanceName == "" {
 		o.X11InstanceName = defaultX11InstanceName()

@@ -285,6 +285,10 @@ func (w *Window) ResetInputContext() error {
 	if !_glfw.initialized {
 		return NotInitialized
 	}
+	if activePlatform == PlatformWayland {
+		wlResetInputContext(w)
+		return nil
+	}
 	if w.platform.ic == 0 {
 		return nil
 	}
@@ -458,12 +462,12 @@ func (w *Window) inputPreedit() {
 // platformSetTextInputEnabled gives the input method the window's key presses
 // while text input is enabled, and takes them back, with the composition it
 // holds, while it is not.
-func (w *Window) platformSetTextInputEnabled(enabled bool) {
+func (w *Window) x11SetTextInputEnabled(enabled bool) {
 	if w.platform.ic == 0 {
 		return
 	}
 	if enabled {
-		if w.platformWindowFocused() {
+		if w.x11WindowFocused() {
 			xSetICFocus(w.platform.ic)
 		}
 		return
@@ -485,7 +489,7 @@ var (
 
 // platformSetTextInputRect puts the input method's composition or candidate
 // window under the caret: the spot location is the left end of its baseline.
-func (w *Window) platformSetTextInputRect() {
+func (w *Window) x11SetTextInputRect() {
 	if w.platform.ic == 0 {
 		return
 	}
@@ -498,6 +502,8 @@ func (w *Window) platformSetTextInputRect() {
 	xSetICValues(w.platform.ic, "preeditAttributes", list, 0)
 	xFree(list)
 }
+
+func (w *Window) x11SetTextInputContext() {}
 
 // inheritedFeedback returns the feedback for n characters replacing length
 // characters at first, for text the input method sent none with: it keeps the

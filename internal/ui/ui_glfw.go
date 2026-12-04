@@ -80,6 +80,10 @@ type glfwBackend struct {
 	// bufferOnceSwapped must be accessed from the main thread.
 	bufferOnceSwapped bool
 
+	// userVisible tracks the runtime window visibility requested by the app
+	// (initialized from settings.isInitWindowVisible and updated by setWindowVisible).
+	userVisible atomic.Bool
+
 	// lastFrameMonitor is the monitor the window was presented on at the previous frame.
 	// lastFrameMonitor must be accessed from the main thread.
 	lastFrameMonitor *Monitor
@@ -170,13 +174,47 @@ func newGLFWBackend(u *UserInterface, settings *windowSettings) *glfwBackend {
 		ui:       u,
 		settings: settings,
 	}
+	b.userVisible.Store(settings.isInitWindowVisible())
 	b.windowToRestore.pos = image.Pt(invalidPos, invalidPos)
 	b.windowToRestore.size = image.Pt(invalidSize, invalidSize)
 	b.reportedX, b.reportedY = invalidPos, invalidPos
 	return b
 }
 
-var glfwSystemCursors = map[CursorShape]*glfw.Cursor{}
+var (
+	glfwSystemCursors = map[CursorShape]*glfw.Cursor{}
+
+	// Platform hooks overridden on Unix (ui_linbsd.go) where Wayland is supported.
+	isWaylandPlatformFunc       = func() bool { return false }
+	setWaylandAppIDFunc         = func(string) {}
+	setForcedPlatformX11Func    = func() {}
+	canFallbackWaylandToX11Func = func() bool { return false }
+)
+
+func isWaylandPlatform() bool {
+	return isWaylandPlatformFunc()
+}
+
+func (u *glfwBackend) canPresent() bool {
+	if cp, ok := any(u.window).(interface{ CanPresent() bool }); ok {
+		return cp.CanPresent()
+	}
+	return true
+}
+
+func (u *glfwBackend) isMapped() bool {
+	if im, ok := any(u.window).(interface{ IsMapped() bool }); ok {
+		return im.IsMapped()
+	}
+	return true
+}
+
+func (u *glfwBackend) isSuspended() bool {
+	if is, ok := any(u.window).(interface{ IsSuspended() bool }); ok {
+		return is.IsSuspended()
+	}
+	return false
+}
 
 // glfwCursorModeToCursorMode converts a GLFW cursor mode.
 func glfwCursorModeToCursorMode(mode int) CursorMode {
@@ -277,6 +315,52 @@ func (u *UserInterface) initializeGLFW() error {
 	return nil
 }
 
+func (u *UserInterface) registerGLFWGlobalCallbacks() error {
+	// The configuration callback follows every connection and disconnection too, and also
+	// sees a monitor that changed its resolution or scale, which the cached monitors must
+	// follow (#2343).
+	if _, err := glfw.SetMonitorConfigurationCallback(func() {
+		if err := theMonitors.update(); err != nil {
+			u.setError(err)
+			return
+		}
+		if u.isRunning() {
+			u.pushEvent(MonitorEvent{})
+		}
+	}); err != nil {
+		return err
+	}
+	// Pushed before the windows' close requests, which the platform sends after it.
+	if _, err := glfw.SetQuitRequestCallback(func() {
+		if u.isRunning() {
+			u.pushEvent(QuitEvent{})
+		}
+	}); err != nil {
+		return err
+	}
+	if _, err := glfw.SetReopenCallback(func() {
+		if u.isRunning() {
+			u.pushEvent(ReopenEvent{})
+		}
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// reinitGLFWForX11Fallback tears down a failed Wayland GLFW session after glfwInitOnce
+// has already been consumed and reinitializes GLFW with X11 forced. It must be called
+// from the main thread and does not re-call host.Init().
+func (u *UserInterface) reinitGLFWForX11Fallback() error {
+	clear(glfwSystemCursors)
+	_ = glfw.Terminate()
+	setForcedPlatformX11Func()
+	if err := u.initializeGLFW(); err != nil {
+		return err
+	}
+	return u.registerGLFWGlobalCallbacks()
+}
+
 // ensureGLFWInit lazily initializes GLFW and related state on the first call.
 // This is safe to call multiple times; initialization happens only once.
 func (u *UserInterface) ensureGLFWInit() error {
@@ -289,35 +373,7 @@ func (u *UserInterface) ensureGLFWInit() error {
 			u.setError(err)
 			return
 		}
-		// The configuration callback follows every connection and disconnection too, and also
-		// sees a monitor that changed its resolution or scale, which the cached monitors must
-		// follow (#2343).
-		if _, err := glfw.SetMonitorConfigurationCallback(func() {
-			if err := theMonitors.update(); err != nil {
-				u.setError(err)
-				return
-			}
-			if u.isRunning() {
-				u.pushEvent(MonitorEvent{})
-			}
-		}); err != nil {
-			u.setError(err)
-			return
-		}
-		// Pushed before the windows' close requests, which the platform sends after it.
-		if _, err := glfw.SetQuitRequestCallback(func() {
-			if u.isRunning() {
-				u.pushEvent(QuitEvent{})
-			}
-		}); err != nil {
-			u.setError(err)
-			return
-		}
-		if _, err := glfw.SetReopenCallback(func() {
-			if u.isRunning() {
-				u.pushEvent(ReopenEvent{})
-			}
-		}); err != nil {
+		if err := u.registerGLFWGlobalCallbacks(); err != nil {
 			u.setError(err)
 			return
 		}
@@ -409,9 +465,16 @@ func (u *glfwBackend) createWindow() error {
 	}
 
 	// Even just after a window creation, FramebufferSize callback might be invoked (#1847).
-	// Ensure to consume this callback.
-	if err := u.waitForFramebufferSizeCallback(u.window, nil); err != nil {
-		return err
+	// Ensure to consume this callback. On Wayland, initializeWindowAfterCreation already
+	// completes the initial xdg_surface.configure roundtrip, so skip the 100ms wait.
+	if isWaylandPlatform() {
+		if err := u.reportSize(); err != nil {
+			return err
+		}
+	} else {
+		if err := u.waitForFramebufferSizeCallback(u.window, nil); err != nil {
+			return err
+		}
 	}
 
 	if err := u.window.SetCursor(glfwSystemCursors[CursorShape(u.cursorShape.Load())]); err != nil {
@@ -559,6 +622,18 @@ func (u *glfwBackend) registerWindowContentScaleCallback() error {
 			return
 		}
 		u.context.requestFrame()
+	})
+	return err
+}
+
+// registerWindowRefreshCallback requests a frame whenever the platform reports
+// window damage (e.g. Wayland remap after Hide->Show or unsuspend).
+//
+// registerWindowRefreshCallback must be called from the main thread.
+func (u *glfwBackend) registerWindowRefreshCallback() error {
+	_, err := u.window.SetRefreshCallback(func(_ *glfw.Window) {
+		u.context.requestFrame()
+		u.ui.wakeLoop()
 	})
 	return err
 }
@@ -1059,13 +1134,13 @@ func initialWindowSizeForCreate(widthInDIP, heightInDIP int, deviceScaleFactor f
 }
 
 // windowDeviceScaleFactor returns the effective device scale factor for this window.
-// On Windows, this queries the window's live DPI via GLFW's GetContentScale so it stays
-// accurate during WM_DPICHANGED (before the monitor list refreshes) and while a window
-// straddles two monitors with different DPIs.
+// On Windows and Wayland, this queries the window's live content scale via GLFW's
+// GetContentScale so per-window fractional scales stay accurate across mixed-DPI
+// outputs and before the monitor list refreshes.
 //
 // windowDeviceScaleFactor must be called from the main thread.
 func (u *glfwBackend) windowDeviceScaleFactor(m *Monitor) float64 {
-	if runtime.GOOS == "windows" && u.window != nil {
+	if (runtime.GOOS == "windows" || isWaylandPlatform()) && u.window != nil {
 		if sx, _, err := u.window.GetContentScale(); err == nil && sx > 0 {
 			return float64(sx)
 		}
@@ -1081,6 +1156,14 @@ func (u *glfwBackend) windowDeviceScaleFactor(m *Monitor) float64 {
 // capturedWidth and capturedHeight are the size captured on entering fullscreen on
 // capturedMonitor, or invalidSize when there is none.
 func windowSizeToRestore(capturedWidth, capturedHeight int, capturedMonitor *Monitor, widthInDIP, heightInDIP int, monitor *Monitor) (int, int) {
+	scale := 1.0
+	if monitor != nil {
+		scale = monitor.DeviceScaleFactor()
+	}
+	return windowSizeToRestoreWithScale(capturedWidth, capturedHeight, capturedMonitor, widthInDIP, heightInDIP, monitor, scale)
+}
+
+func windowSizeToRestoreWithScale(capturedWidth, capturedHeight int, capturedMonitor *Monitor, widthInDIP, heightInDIP int, monitor *Monitor, scale float64) (int, int) {
 	// Restore the captured pixel size, as converting a size in device-independent pixels back
 	// would not return it at a fractional scale factor. A pixel count is that apparent size only
 	// on the monitor it was captured on, so use the size in device-independent pixels on any
@@ -1088,7 +1171,7 @@ func windowSizeToRestore(capturedWidth, capturedHeight int, capturedMonitor *Mon
 	if capturedWidth != invalidSize && capturedHeight != invalidSize && capturedMonitor == monitor {
 		return capturedWidth, capturedHeight
 	}
-	return windowSizeInGLFWPixels(widthInDIP, heightInDIP, monitor.DeviceScaleFactor())
+	return windowSizeInGLFWPixels(widthInDIP, heightInDIP, scale)
 }
 
 // setWindowSize must be called from the main thread.
@@ -1239,7 +1322,7 @@ func (u *glfwBackend) setFullscreen(fullscreen bool) error {
 	if err != nil {
 		return err
 	}
-	ww, wh := windowSizeToRestore(restoreSize.X, restoreSize.Y, restoreMonitor, u.windowWidthInDIP, u.windowHeightInDIP, m)
+	ww, wh := windowSizeToRestoreWithScale(restoreSize.X, restoreSize.Y, restoreMonitor, u.windowWidthInDIP, u.windowHeightInDIP, m, u.windowDeviceScaleFactor(m))
 	if u.isNativeFullscreenAvailable() {
 		if err := u.setNativeFullscreen(false); err != nil {
 			return err
@@ -1366,22 +1449,24 @@ func (u *glfwBackend) currentMonitorImpl() (*Monitor, error) {
 		return m, nil
 	}
 
-	// As the fallback, detect the monitor from the window.
-	x, y, err := u.window.GetPos()
-	if err != nil {
-		return nil, err
-	}
-	// On fullscreen, shift the position slightly. Otherwise, a wrong monitor could be detected, as the position is on the edge (#2794).
-	f, err := u.isFullscreen()
-	if err != nil {
-		return nil, err
-	}
-	if f {
-		x++
-		y++
-	}
-	if m := theMonitors.monitorFromPosition(x, y); m != nil {
-		return m, nil
+	if !isWaylandPlatform() {
+		// As the fallback, detect the monitor from the window.
+		x, y, err := u.window.GetPos()
+		if err != nil {
+			return nil, err
+		}
+		// On fullscreen, shift the position slightly. Otherwise, a wrong monitor could be detected, as the position is on the edge (#2794).
+		f, err := u.isFullscreen()
+		if err != nil {
+			return nil, err
+		}
+		if f {
+			x++
+			y++
+		}
+		if m := theMonitors.monitorFromPosition(x, y); m != nil {
+			return m, nil
+		}
 	}
 
 	if m := theMonitors.primaryMonitor(); m != nil {
@@ -1409,6 +1494,11 @@ func (u *glfwBackend) maximizeWindow() error {
 
 	if err := u.window.Maximize(); err != nil {
 		return err
+	}
+	if isWaylandPlatform() {
+		// Wayland compositors (notably tiling WMs like Sway) may ignore or defer maximize
+		// requests asynchronously; never spin waiting on glfw.Maximized.
+		return nil
 	}
 
 	// On Linux/UNIX, maximizing might not finish even though Maximize returns. Just wait for its finish.
@@ -1443,6 +1533,11 @@ func (u *glfwBackend) iconifyWindow() error {
 	if err := u.window.Iconify(); err != nil {
 		return err
 	}
+	if isWaylandPlatform() {
+		// Wayland xdg_toplevel has no minimized state query; return immediately instead of
+		// stalling for the 1-second timeout.
+		return nil
+	}
 
 	// On Linux/UNIX, iconifying might not finish even though Iconify returns. Just wait for its finish,
 	// for a while: an X server with no window manager, as Xvfb alone, never iconifies a window.
@@ -1467,6 +1562,9 @@ func (u *glfwBackend) iconifyWindow() error {
 func (u *glfwBackend) restoreWindow() error {
 	if err := u.window.Restore(); err != nil {
 		return err
+	}
+	if isWaylandPlatform() {
+		return nil
 	}
 
 	// On Linux/UNIX, restoring might not finish even though Restore returns (#1608). Just wait for its finish.
@@ -1496,8 +1594,14 @@ func (u *glfwBackend) restoreWindow() error {
 
 // setWindowVisible must be called from the main thread.
 func (u *glfwBackend) setWindowVisible(visible bool) error {
+	u.userVisible.Store(visible)
 	if visible {
-		return u.window.Show()
+		if err := u.window.Show(); err != nil {
+			return err
+		}
+		u.context.requestFrame()
+		u.ui.wakeLoop()
+		return nil
 	}
 	return u.window.Hide()
 }

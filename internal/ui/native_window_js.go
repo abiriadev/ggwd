@@ -8,5 +8,7 @@ func (w *jsWindow) SetTextInputRect(x, y, width, height float64)                
 func (w *jsWindow) AccessibilityView() uintptr                                          { return 0 }
 func (w *jsWindow) SetAccessibilityHandlers(func() uintptr, func(x, y float64) uintptr) {}
 func (w *jsWindow) SetGetObjectHandler(func(wparam, lparam uintptr) (uintptr, bool))    {}
+func (w *jsWindow) MouseDownEvent() uintptr                                             { return 0 }
+func (w *jsWindow) CancelMousePress()                                                   {}
 
 func (w *jsWindow) SetTextInputContext(before, after string) {}

@@ -141,3 +141,12 @@ func (w *Window) handleNativeMessage(msg uint32, wp, lp uintptr) (uintptr, bool)
 	}
 	return 0, false
 }
+
+func (w *Window) platformMouseDownEvent() uintptr { return 0 }
+
+func (w *Window) platformCancelMousePress() {
+	_ = _ReleaseCapture()
+	for i := MouseButton(0); i <= MouseButtonLast; i++ {
+		w.mouseButtons[i] = Release
+	}
+}

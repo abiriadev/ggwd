@@ -230,3 +230,21 @@ func (w *Window) textInRange(location, length int) (string, nsRange, bool) {
 	end := min(location+max(length, 0), len(units))
 	return string(utf16.Decode(units[location:end])), nsRange{Location: uintptr(location), Length: uintptr(end - location)}, true
 }
+
+func (w *Window) platformMouseDownEvent() uintptr {
+	if w.platform.lastMouseDown == 0 {
+		return 0
+	}
+	if objc.ID(objc.GetClass("NSEvent")).Send(sel_pressedMouseButtons)&1 == 0 {
+		w.clearMouseDown()
+		return 0
+	}
+	return uintptr(w.platform.lastMouseDown)
+}
+
+func (w *Window) platformCancelMousePress() {
+	w.clearMouseDown()
+	for i := MouseButton(0); i <= MouseButtonLast; i++ {
+		w.mouseButtons[i] = Release
+	}
+}

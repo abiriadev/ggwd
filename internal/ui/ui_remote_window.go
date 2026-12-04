@@ -323,3 +323,5 @@ func (w *remoteWindow) AccessibilityView() uintptr { return 0 }
 func (w *remoteWindow) SetAccessibilityHandlers(children func() uintptr, hitTest func(x, y float64) uintptr) {
 }
 func (w *remoteWindow) SetGetObjectHandler(func(wparam, lparam uintptr) (uintptr, bool)) {}
+func (w *remoteWindow) MouseDownEvent() uintptr                                          { return 0 }
+func (w *remoteWindow) CancelMousePress()                                                {}

@@ -366,6 +366,7 @@ func registerGLFWClasses() error {
 					if window == nil {
 						return
 					}
+					window.clearMouseDown()
 					flags := uintptr(event.Send(sel_modifierFlags))
 					window.inputMouseClick(MouseButton1, Release, translateFlags(flags))
 				},
@@ -434,6 +435,7 @@ func registerGLFWClasses() error {
 					if window == nil {
 						return
 					}
+					window.noteMouseDown(event)
 					handleMouseMoved(window, event)
 				},
 			},

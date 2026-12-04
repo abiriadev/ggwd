@@ -89,6 +89,8 @@ type AppWindow interface {
 	AccessibilityView() uintptr
 	SetAccessibilityHandlers(children func() uintptr, hitTest func(x, y float64) uintptr)
 	SetGetObjectHandler(func(wparam, lparam uintptr) (uintptr, bool))
+	MouseDownEvent() uintptr
+	CancelMousePress()
 
 	// Handle is a value the app attaches to the window, and gets back from the window in events.
 	Handle() any

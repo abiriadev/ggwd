@@ -87,6 +87,14 @@ func (w *Window) SetAccessibilityHandlers(children func() uintptr, hitTest func(
 
 func (w *Window) AccessibilityView() uintptr { return w.platformAccessibilityView() }
 
+// MouseDownEvent returns the active initiating NSEvent for a left-button
+// press or drag on macOS while the button is still down, or 0 elsewhere.
+func (w *Window) MouseDownEvent() uintptr { return w.platformMouseDownEvent() }
+
+// CancelMousePress releases native pointer capture / implicit grab and resets
+// button press bookkeeping so an external OS drag session can take over cleanly.
+func (w *Window) CancelMousePress() { w.platformCancelMousePress() }
+
 // utf16ByteOffset clamps a UTF-16 offset to a UTF-8 character boundary.
 func utf16ByteOffset(text string, offset int) int {
 	units := 0

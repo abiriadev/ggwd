@@ -49,3 +49,17 @@ func SetAccessibilityHandlers(w *ggwd.Window, children func() uintptr, hitTest f
 func SetGetObjectHandler(w *ggwd.Window, f func(wparam, lparam uintptr) (uintptr, bool)) {
 	windowbridge.UI(w).SetGetObjectHandler(f)
 }
+
+// MouseDownEvent returns the active initiating NSEvent for an in-progress left-button
+// press or drag on macOS while the button is still held, or 0 elsewhere.
+// It runs on the main thread.
+func MouseDownEvent(w *ggwd.Window) uintptr {
+	return windowbridge.UI(w).MouseDownEvent()
+}
+
+// CancelMousePress releases native pointer capture (Windows) or implicit pointer grab (X11)
+// and resets button press bookkeeping so an external OS drag session can take over cleanly.
+// It runs on the main thread.
+func CancelMousePress(w *ggwd.Window) {
+	windowbridge.UI(w).CancelMousePress()
+}

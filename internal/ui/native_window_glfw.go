@@ -46,6 +46,15 @@ func (w *appWindow) SetGetObjectHandler(f func(wparam, lparam uintptr) (uintptr,
 	w.withNativeWindow(func(n *glfw.Window) { n.SetGetObjectHandler(f) })
 }
 
+func (w *appWindow) MouseDownEvent() (ev uintptr) {
+	w.withNativeWindow(func(n *glfw.Window) { ev = n.MouseDownEvent() })
+	return
+}
+
+func (w *appWindow) CancelMousePress() {
+	w.withNativeWindow(func(n *glfw.Window) { n.CancelMousePress() })
+}
+
 func (u *glfwBackend) registerNativeCallbacks() error {
 	aw := u.appWindow()
 	u.window.SetTextInputEnabled(true)

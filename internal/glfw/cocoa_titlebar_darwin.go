@@ -214,3 +214,11 @@ func (w *Window) noteMouseDown(event objc.ID) {
 	}
 	w.platform.lastMouseDown = event.Send(sel_retain)
 }
+
+// clearMouseDown releases any retained left-button event once the gesture ends.
+func (w *Window) clearMouseDown() {
+	if w.platform.lastMouseDown != 0 {
+		w.platform.lastMouseDown.Send(sel_release)
+		w.platform.lastMouseDown = 0
+	}
+}

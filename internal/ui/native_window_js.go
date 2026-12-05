@@ -10,5 +10,8 @@ func (w *jsWindow) SetAccessibilityHandlers(func() uintptr, func(x, y float64) u
 func (w *jsWindow) SetGetObjectHandler(func(wparam, lparam uintptr) (uintptr, bool))    {}
 func (w *jsWindow) MouseDownEvent() uintptr                                             { return 0 }
 func (w *jsWindow) CancelMousePress()                                                   {}
+func (w *jsWindow) ExportWaylandHandle() (string, func())                               { return "", func() {} }
+func (w *jsWindow) StartWaylandDrag([]DragOffer, func(bool)) error                      { return ErrDragUnsupported }
+func (w *jsWindow) ActivateWithToken(string) bool                                       { return false }
 
 func (w *jsWindow) SetTextInputContext(before, after string) {}

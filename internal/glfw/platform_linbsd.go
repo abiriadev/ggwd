@@ -564,3 +564,24 @@ func (w *Window) platformCancelMousePress() {
 	}
 	w.x11CancelMousePress()
 }
+
+func (w *Window) platformExportWaylandHandle() (string, func()) {
+	if activePlatform == PlatformWayland {
+		return w.wlExportWaylandHandle()
+	}
+	return "", func() {}
+}
+
+func (w *Window) platformStartWaylandDrag(offers []DragOffer, onEnd func(dropped bool)) error {
+	if activePlatform == PlatformWayland {
+		return w.wlStartOutboundDrag(offers, onEnd)
+	}
+	return ErrDragUnsupported
+}
+
+func (w *Window) platformActivateWithToken(token string) bool {
+	if activePlatform == PlatformWayland {
+		return w.wlActivateWithToken(token)
+	}
+	return false
+}

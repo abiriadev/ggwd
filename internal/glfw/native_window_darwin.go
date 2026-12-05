@@ -248,3 +248,9 @@ func (w *Window) platformCancelMousePress() {
 		w.mouseButtons[i] = Release
 	}
 }
+
+func (w *Window) platformExportWaylandHandle() (string, func()) { return "", func() {} }
+func (w *Window) platformStartWaylandDrag([]DragOffer, func(bool)) error {
+	return ErrDragUnsupported
+}
+func (w *Window) platformActivateWithToken(string) bool { return false }

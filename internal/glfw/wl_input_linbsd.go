@@ -635,6 +635,13 @@ func wlHandlePointerEvent(proxy uintptr, opcode uint32, args []wlArg) {
 			return
 		}
 
+		// Recovery safety net: receiving a normal pointer enter after the
+		// post-start_drag sync completed means the compositor is no longer
+		// holding an active drag grab.
+		if drag := seat.data.activeDrag; drag != nil && drag.syncDone && !drag.dropPerformed {
+			wlFinishActiveDrag(false)
+		}
+
 		seat.pointerEnterSer = serial
 		seat.serials.lastPointerEnter = serial
 		seat.pointerTarget = target
@@ -687,6 +694,7 @@ func wlHandlePointerEvent(proxy uintptr, opcode uint32, args []wlArg) {
 				seat.serials.lastPointerButton = 0
 				seat.serials.lastPointerButtonSeat = 0
 				seat.serials.lastPointerButtonWin = nil
+				clear(seat.serials.pressedButtons)
 			}
 			if target.kind != wlSurfaceContent {
 				wlCSDHandlePointerLeave(target.window, target.kind, serial)
@@ -758,19 +766,40 @@ func wlHandlePointerEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		}
 
 		seat.serials.lastInputSerial = serial
-		if state == wlPointerButtonStatePressed {
-			seat.serials.lastPointerButton = serial
-			seat.serials.lastPointerButtonSeat = seat.proxy
-			seat.serials.lastPointerButtonWin = target.window
-		} else if seat.serials.lastPointerButtonWin == target.window {
-			seat.serials.lastPointerButton = 0
-			seat.serials.lastPointerButtonSeat = 0
-			seat.serials.lastPointerButtonWin = nil
+
+		// Recovery safety net: receiving a pointer button event after the
+		// post-start_drag sync completed means no compositor drag grab is active.
+		if drag := seat.data.activeDrag; drag != nil && drag.syncDone && !drag.dropPerformed {
+			wlFinishActiveDrag(false)
 		}
 
 		if target.kind != wlSurfaceContent {
 			wlCSDHandlePointerButton(target.window, target.kind, serial, timeMs, button, state)
 			return
+		}
+
+		// Track content-surface implicit pointer grab: the grab begins on the
+		// first pressed button (0 -> 1) and lasts until all buttons release
+		// (1 -> 0), so pressing/releasing a second button does not overwrite or
+		// clear the initial grab serial required by start_drag / move / resize.
+		if state == wlPointerButtonStatePressed {
+			if seat.serials.pressedButtons == nil {
+				seat.serials.pressedButtons = map[uint32]struct{}{}
+			}
+			if len(seat.serials.pressedButtons) == 0 || seat.serials.lastPointerButtonWin != target.window {
+				clear(seat.serials.pressedButtons)
+				seat.serials.lastPointerButton = serial
+				seat.serials.lastPointerButtonSeat = seat.proxy
+				seat.serials.lastPointerButtonWin = target.window
+			}
+			seat.serials.pressedButtons[button] = struct{}{}
+		} else if seat.serials.lastPointerButtonWin == target.window {
+			delete(seat.serials.pressedButtons, button)
+			if len(seat.serials.pressedButtons) == 0 {
+				seat.serials.lastPointerButton = 0
+				seat.serials.lastPointerButtonSeat = 0
+				seat.serials.lastPointerButtonWin = nil
+			}
 		}
 
 		mb, ok := wlEvdevButtonToGLFW(button)
@@ -1757,6 +1786,7 @@ func (w *Window) wlCancelMousePress() {
 		s.lastPointerButton = 0
 		s.lastPointerButtonSeat = 0
 		s.lastPointerButtonWin = nil
+		clear(s.pressedButtons)
 	}
 	for i := MouseButton(0); i <= MouseButtonLast; i++ {
 		w.mouseButtons[i] = Release
@@ -1804,6 +1834,7 @@ func wlClearWindowInputRefs(w *Window) {
 		seat.serials.lastPointerButton = 0
 		seat.serials.lastPointerButtonSeat = 0
 		seat.serials.lastPointerButtonWin = nil
+		clear(seat.serials.pressedButtons)
 	}
 	if seat.serials.lastTouchDownWin == w {
 		seat.serials.lastTouchDown = 0

@@ -5,7 +5,28 @@
 
 package glfw
 
-import "unicode/utf16"
+import (
+	"errors"
+	"unicode/utf16"
+)
+
+// DragOffer pairs a MIME type with its payload bytes for an outbound Wayland
+// drag-and-drop operation.
+type DragOffer struct {
+	MIME string
+	Data []byte
+}
+
+var (
+	// ErrDragUnsupported indicates that Wayland outbound drag-and-drop is not
+	// supported on the active platform or window.
+	ErrDragUnsupported = errors.New("glfw: wayland outbound drag unsupported")
+	// ErrNoDragGesture indicates that no active pointer press or touch gesture
+	// serial exists on the window to initiate a drag.
+	ErrNoDragGesture = errors.New("glfw: no active drag gesture")
+	// ErrDragInProgress indicates that an outbound Wayland drag is already active.
+	ErrDragInProgress = errors.New("glfw: wayland drag already in progress")
+)
 
 // Native hooks belong to the window and are accessed only on the main thread.
 type nativeWindowState struct {
@@ -94,6 +115,21 @@ func (w *Window) MouseDownEvent() uintptr { return w.platformMouseDownEvent() }
 // CancelMousePress releases native pointer capture / implicit grab and resets
 // button press bookkeeping so an external OS drag session can take over cleanly.
 func (w *Window) CancelMousePress() { w.platformCancelMousePress() }
+
+// ExportWaylandHandle exports w's toplevel via zxdg_exporter_v2 on Wayland and
+// returns the opaque handle string and a release function. Elsewhere it returns
+// ("", noop).
+func (w *Window) ExportWaylandHandle() (string, func()) { return w.platformExportWaylandHandle() }
+
+// StartWaylandDrag initiates a copy-only outbound Wayland drag-and-drop session
+// offering offers on w. Elsewhere it returns ErrDragUnsupported.
+func (w *Window) StartWaylandDrag(offers []DragOffer, onEnd func(dropped bool)) error {
+	return w.platformStartWaylandDrag(offers, onEnd)
+}
+
+// ActivateWithToken activates w's surface using an external xdg_activation_v1
+// token on Wayland. Elsewhere it returns false.
+func (w *Window) ActivateWithToken(token string) bool { return w.platformActivateWithToken(token) }
 
 // utf16ByteOffset clamps a UTF-16 offset to a UTF-8 character boundary.
 func utf16ByteOffset(text string, offset int) int {

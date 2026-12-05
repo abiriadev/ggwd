@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -96,6 +98,8 @@ func wlDestroyDataDevice() {
 	data.offerMIMEs = nil
 	data.offerActions = nil
 
+	wlFinishActiveDrag(false)
+
 	if data.selectionSource != 0 {
 		delete(data.sourcePayloads, data.selectionSource)
 		wlDataSourceDestroyReq(data.selectionSource)
@@ -116,6 +120,15 @@ func wlDestroyDataDevice() {
 
 func wlClearWindowDragRef(w *Window) {
 	data := &_glfw.platformWindow.wl.seat.data
+	if data.activeDrag != nil && data.activeDrag.window == w {
+		if data.activeDrag.dropPerformed {
+			// Drop already occurred; keep wl_data_source alive so the target
+			// can finish reading and emit dnd_finished/cancelled.
+			data.activeDrag.window = nil
+		} else {
+			wlFinishActiveDrag(false)
+		}
+	}
 	if data.dragWindow != w {
 		return
 	}
@@ -422,8 +435,188 @@ func wlDispatchCompletedDrops() {
 	}
 }
 
+func wlFinishActiveDrag(dropped bool) {
+	wl := &_glfw.platformWindow.wl
+	data := &wl.seat.data
+	drag := data.activeDrag
+	if drag == nil {
+		return
+	}
+	data.activeDrag = nil
+	if drag.syncCallback != 0 {
+		wlDestroyProxy(drag.syncCallback)
+		drag.syncCallback = 0
+	}
+	if drag.source != 0 {
+		wlDataSourceDestroyReq(drag.source)
+		if wl.display != 0 {
+			_ = wlFlushDisplay()
+		}
+	}
+	if drag.onEnd != nil {
+		go drag.onEnd(dropped)
+	}
+}
+
+const wlMaxProtocolStringBytes = 1024
+
+func wlValidProtocolString(s string) bool {
+	return s != "" && len(s) <= wlMaxProtocolStringBytes &&
+		strings.IndexByte(s, 0) < 0 && utf8.ValidString(s)
+}
+
+// wlPrepareDragOffers validates and copies the offered MIME payloads, preserving
+// the caller's first-seen MIME order while rejecting empty, non-UTF-8, oversized,
+// NUL-containing, or duplicate MIME types.
+func wlPrepareDragOffers(offers []DragOffer) ([]string, map[string][]byte, error) {
+	if len(offers) == 0 {
+		return nil, nil, errors.New("glfw: wayland: drag requires at least one MIME offer")
+	}
+	order := make([]string, 0, len(offers))
+	byMIME := make(map[string][]byte, len(offers))
+	for _, o := range offers {
+		if !wlValidProtocolString(o.MIME) {
+			return nil, nil, fmt.Errorf("glfw: wayland: invalid drag MIME type %q", o.MIME)
+		}
+		if _, dup := byMIME[o.MIME]; dup {
+			return nil, nil, fmt.Errorf("glfw: wayland: duplicate drag MIME type %q", o.MIME)
+		}
+		order = append(order, o.MIME)
+		byMIME[o.MIME] = slices.Clone(o.Data)
+	}
+	return order, byMIME, nil
+}
+
+// wlStartOutboundDrag initiates an outbound copy-only Wayland drag-and-drop session on
+// w using wl_data_device.start_drag and the window's active implicit pointer
+// grab serial. Requires wl_data_device_manager v3+ so dnd_finished/cancelled
+// termination events are guaranteed. Must be called on the main thread.
+func (w *Window) wlStartOutboundDrag(offers []DragOffer, onEnd func(dropped bool)) error {
+	if activePlatform != PlatformWayland {
+		return ErrDragUnsupported
+	}
+	wl := &_glfw.platformWindow.wl
+	data := &wl.seat.data
+	if w == nil || wl.display == 0 || wl.dataDeviceManager == 0 || wl.dataDeviceManagerVersion < 3 ||
+		data.device == 0 || w.platform.wl.surface == 0 || !w.platform.wl.mapped.Load() {
+		return ErrDragUnsupported
+	}
+	if data.activeDrag != nil {
+		return ErrDragInProgress
+	}
+	order, byMIME, err := wlPrepareDragOffers(offers)
+	if err != nil {
+		return err
+	}
+	_, serial, ok := wlLastImplicitGrabSerial(w)
+	if !ok {
+		return ErrNoDragGesture
+	}
+
+	src := wlDataDeviceManagerCreateSourceReq(wl.dataDeviceManager)
+	if src == 0 {
+		return fmt.Errorf("glfw: wayland: failed to create drag wl_data_source: %w", PlatformError)
+	}
+	if err := wlAddDispatcher(src, wlHandleDataSourceEvent); err != nil {
+		wlDataSourceDestroyReq(src)
+		return err
+	}
+	for _, mime := range order {
+		wlDataSourceOfferReq(src, mime)
+	}
+	wlDataSourceSetActionsReq(src, wlDataDeviceManagerDndActionCopy)
+
+	drag := &wlOutboundDrag{
+		source: src,
+		window: w,
+		offers: byMIME,
+		onEnd:  onEnd,
+	}
+	data.activeDrag = drag
+
+	wlDataDeviceStartDragReq(data.device, src, w.platform.wl.surface, 0, serial)
+
+	// Issue a wl_display.sync after start_drag so that if the compositor
+	// silently ignores the request (e.g. stale serial in Mutter/KWin without
+	// emitting wl_data_source.cancelled), we observe that pointer focus never
+	// left and recover activeDrag cleanly.
+	if syncCB := wlDisplaySyncReq(wl.display); syncCB != 0 {
+		drag.syncCallback = syncCB
+		if err := wlAddDispatcher(syncCB, func(proxy uintptr, opcode uint32, _ []wlArg) {
+			if opcode != wlCallbackEventDone {
+				return
+			}
+			wlDestroyProxy(proxy)
+			if data.activeDrag != drag {
+				return
+			}
+			if drag.syncCallback == proxy {
+				drag.syncCallback = 0
+			}
+			drag.syncDone = true
+			if !drag.dropPerformed && wl.seat.pointerFocus != nil {
+				wlFinishActiveDrag(false)
+			}
+		}); err != nil {
+			drag.syncCallback = 0
+			wlDestroyProxy(syncCB)
+		}
+	}
+
+	if err := wlFlushDisplay(); err != nil && !errors.Is(err, unix.EAGAIN) {
+		data.activeDrag = nil
+		if drag.syncCallback != 0 {
+			wlDestroyProxy(drag.syncCallback)
+		}
+		wlDataSourceDestroyReq(src)
+		return err
+	}
+
+	// Consume the implicit grab serial and clear pressed-button bookkeeping now
+	// that the compositor owns the drag grab.
+	w.wlCancelMousePress()
+	return nil
+}
+
 func wlHandleDataSourceEvent(proxy uintptr, opcode uint32, args []wlArg) {
 	data := &_glfw.platformWindow.wl.seat.data
+	if data.activeDrag != nil && data.activeDrag.source == proxy {
+		switch opcode {
+		case wlDataSourceEventSend:
+			if len(args) < 2 {
+				return
+			}
+			mime := args[0].String()
+			fd := int(args[1].FD())
+			if fd < 0 {
+				return
+			}
+			payload, ok := data.activeDrag.offers[mime]
+			if !ok {
+				_ = unix.Close(fd)
+				return
+			}
+			// Write asynchronously so the main Wayland event loop never blocks
+			// (and intra-process drops never deadlock).
+			go wlWriteAllAndClose(fd, payload)
+
+		case wlDataSourceEventDndDropPerformed:
+			data.activeDrag.dropPerformed = true
+
+		case wlDataSourceEventDndFinished:
+			wlFinishActiveDrag(true)
+
+		case wlDataSourceEventCancelled:
+			wlFinishActiveDrag(false)
+
+		case wlDataSourceEventAction:
+			if len(args) >= 1 {
+				data.activeDrag.action = args[0].Uint32()
+			}
+		}
+		return
+	}
+
 	switch opcode {
 	case wlDataSourceEventSend:
 		if len(args) < 2 {
@@ -435,6 +628,10 @@ func wlHandleDataSourceEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		}
 		payload, ok := data.sourcePayloads[proxy]
 		if !ok {
+			if proxy != data.selectionSource {
+				_ = unix.Close(fd)
+				return
+			}
 			payload = []byte(data.clipboardText)
 		}
 		// Write asynchronously so the main Wayland event loop never blocks.

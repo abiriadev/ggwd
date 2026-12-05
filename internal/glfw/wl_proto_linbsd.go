@@ -37,6 +37,8 @@ type wlExtInterfaces struct {
 	zwpPointerConstraintsV1     uintptr
 	zwpLockedPointerV1          uintptr
 	zwpConfinedPointerV1        uintptr
+	zxdgExporterV2              uintptr
+	zxdgExportedV2              uintptr
 }
 
 type wlMessageSpec struct {
@@ -121,6 +123,8 @@ func buildExtensionInterfaces(arena *wlArena) wlExtInterfaces {
 		zwpPointerConstraintsV1:     allocIface(),
 		zwpLockedPointerV1:          allocIface(),
 		zwpConfinedPointerV1:        allocIface(),
+		zxdgExporterV2:              allocIface(),
+		zxdgExportedV2:              allocIface(),
 	}
 
 	// Pass 2: populate methods, events, signatures, and type arrays.
@@ -402,6 +406,24 @@ func buildExtensionInterfaces(arena *wlArena) wlExtInterfaces {
 		[]wlMessageSpec{
 			{name: "confined", signature: ""},
 			{name: "unconfined", signature: ""},
+		},
+	)
+
+	// 11. xdg-foreign-unstable-v2 (v1)
+	arenaInitInterface(arena, ext.zxdgExporterV2, "zxdg_exporter_v2", 1,
+		[]wlMessageSpec{
+			{name: "destroy", signature: ""},
+			{name: "export_toplevel", signature: "no", types: []uintptr{ext.zxdgExportedV2, wlSurfaceInterface}},
+		},
+		nil,
+	)
+
+	arenaInitInterface(arena, ext.zxdgExportedV2, "zxdg_exported_v2", 1,
+		[]wlMessageSpec{
+			{name: "destroy", signature: ""},
+		},
+		[]wlMessageSpec{
+			{name: "handle", signature: "s", types: []uintptr{0}},
 		},
 	)
 
@@ -768,6 +790,12 @@ const (
 	zwpConfinedPointerSetRegion          uint32 = 1
 	zwpConfinedPointerEventConfined      uint32 = 0
 	zwpConfinedPointerEventUnconfined    uint32 = 1
+
+	// zxdg_exporter_v2 & zxdg_exported_v2
+	zxdgExporterV2Destroy        uint32 = 0
+	zxdgExporterV2ExportToplevel uint32 = 1
+	zxdgExportedV2Destroy        uint32 = 0
+	zxdgExportedV2EventHandle    uint32 = 0
 )
 
 // --- GC-Safe Protocol Request Wrappers ---
@@ -967,6 +995,10 @@ func wlDataDeviceManagerGetDeviceReq(mgr, seat uintptr) uintptr {
 	return wlMarshalConstructor(mgr, wlDataDeviceManagerGetDataDevice, wlDataDeviceInterface, wlArgNewID(0), wlArgObj(seat))
 }
 
+func wlDataDeviceStartDragReq(dev, source, origin, icon uintptr, serial uint32) {
+	wlMarshal(dev, wlDataDeviceStartDrag, wlArgObj(source), wlArgObj(origin), wlArgObj(icon), wlArgUint(serial))
+}
+
 func wlDataDeviceSetSelectionReq(dev, source uintptr, serial uint32) {
 	wlMarshal(dev, wlDataDeviceSetSelection, wlArgObj(source), wlArgUint(serial))
 }
@@ -990,6 +1022,12 @@ func wlDataSourceOfferReq(src uintptr, mimeType string) {
 
 func wlDataSourceDestroyReq(src uintptr) {
 	wlMarshalDestroy(src, wlDataSourceDestroy)
+}
+
+func wlDataSourceSetActionsReq(src uintptr, dndActions uint32) {
+	if wlProxyGetVersion(src) >= 3 {
+		wlMarshal(src, wlDataSourceSetActions, wlArgUint(dndActions))
+	}
 }
 
 func wlDataOfferAcceptReq(offer uintptr, serial uint32, mimeType string) {
@@ -1249,3 +1287,14 @@ func zwpLockedPointerSetCursorPosHintReq(lp uintptr, sx, sy float64) {
 	wlMarshal(lp, zwpLockedPointerSetCursorPosHint, wlArgFixed(wlFloat64ToFixed(sx)), wlArgFixed(wlFloat64ToFixed(sy)))
 }
 func zwpConfinedPointerDestroyReq(cp uintptr) { wlMarshalDestroy(cp, zwpConfinedPointerDestroy) }
+
+// xdg-foreign-unstable-v2 wrappers
+
+func zxdgExporterV2DestroyReq(exp uintptr) { wlMarshalDestroy(exp, zxdgExporterV2Destroy) }
+
+func zxdgExporterV2ExportToplevelReq(exp, surface uintptr) uintptr {
+	return wlMarshalConstructor(exp, zxdgExporterV2ExportToplevel, _glfw.platformWindow.wl.ext.zxdgExportedV2,
+		wlArgNewID(0), wlArgObj(surface))
+}
+
+func zxdgExportedV2DestroyReq(exported uintptr) { wlMarshalDestroy(exported, zxdgExportedV2Destroy) }

@@ -15,6 +15,8 @@
 package ui
 
 import (
+	"errors"
+	"fmt"
 	"image"
 	"io/fs"
 	"sync/atomic"
@@ -23,6 +25,24 @@ import (
 	"github.com/ironpark/ggfx/host"
 
 	"github.com/ironpark/ggwd/internal/colormode"
+)
+
+// DragOffer pairs a MIME type with its payload bytes for an outbound Wayland
+// drag-and-drop operation.
+type DragOffer struct {
+	MIME string
+	Data []byte
+}
+
+var (
+	// ErrDragUnsupported indicates that Wayland outbound drag-and-drop is not
+	// supported on the active platform or window.
+	ErrDragUnsupported = fmt.Errorf("ui: wayland outbound drag unsupported: %w", errors.ErrUnsupported)
+	// ErrNoDragGesture indicates that no active pointer press or touch gesture
+	// serial exists on the window to initiate a drag.
+	ErrNoDragGesture = errors.New("ui: no active drag gesture")
+	// ErrDragInProgress indicates that an outbound Wayland drag is already active.
+	ErrDragInProgress = errors.New("ui: wayland drag already in progress")
 )
 
 // App is what RunApp drives: it receives every event.
@@ -93,6 +113,9 @@ type AppWindow interface {
 	SetGetObjectHandler(func(wparam, lparam uintptr) (uintptr, bool))
 	MouseDownEvent() uintptr
 	CancelMousePress()
+	ExportWaylandHandle() (string, func())
+	StartWaylandDrag(offers []DragOffer, onEnd func(dropped bool)) error
+	ActivateWithToken(token string) bool
 
 	// Handle is a value the app attaches to the window, and gets back from the window in events.
 	Handle() any

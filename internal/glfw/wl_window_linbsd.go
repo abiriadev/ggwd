@@ -6,11 +6,14 @@
 package glfw
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func init() {
@@ -887,6 +890,7 @@ func (w *Window) wlHideWindow() {
 	w.platform.wl.configured.Store(false)
 	w.platform.wl.suspended.Store(false)
 	w.wlCancelFrameCallback()
+	w.wlDestroyExportedHandles()
 	wlDestroyWindowCSD(w)
 
 	if w.platform.wl.xdgDecoration != 0 {
@@ -951,8 +955,9 @@ func (w *Window) wlDestroyWindow() error {
 		w.platform.wl.eglWindow = 0
 	}
 
-	// 3. Cancel pending frame callback and activation token.
+	// 3. Cancel pending frame callback, activation token, and exported handles.
 	w.wlCancelFrameCallback()
+	w.wlDestroyExportedHandles()
 	if w.platform.wl.activationToken != 0 {
 		xdgActivationTokenDestroyReq(w.platform.wl.activationToken)
 		w.platform.wl.activationToken = 0
@@ -1187,6 +1192,104 @@ func (w *Window) wlRequestWindowAttention() {
 func (w *Window) wlFocusWindow() error {
 	w.wlRequestActivation(true)
 	return nil
+}
+
+// wlActivateWithToken activates w's surface with an externally supplied
+// xdg_activation_v1 token (for example, from an XDG Desktop Portal notification
+// or single-instance handoff). Must be called on the main thread.
+func (w *Window) wlActivateWithToken(token string) bool {
+	if activePlatform != PlatformWayland || w == nil || !wlValidProtocolString(token) {
+		return false
+	}
+	wl := &_glfw.platformWindow.wl
+	if wl.display == 0 || wl.activationMgr == 0 || w.platform.wl.surface == 0 || !w.platform.wl.mapped.Load() {
+		return false
+	}
+	xdgActivationActivateReq(wl.activationMgr, token, w.platform.wl.surface)
+	if err := wlFlushDisplay(); err != nil && !errors.Is(err, unix.EAGAIN) {
+		return false
+	}
+	return true
+}
+
+// wlExportWaylandHandle exports w's toplevel via zxdg_exporter_v2 so external
+// processes (such as XDG Desktop Portal dialogs) can attach modal windows to w.
+// Must be called on the main thread.
+func (w *Window) wlExportWaylandHandle() (string, func()) {
+	if activePlatform != PlatformWayland || w == nil {
+		return "", func() {}
+	}
+	wl := &_glfw.platformWindow.wl
+	if wl.display == 0 || wl.xdgExporterV2 == 0 || w.platform.wl.surface == 0 ||
+		w.platform.wl.xdgToplevel == 0 || !w.platform.wl.mapped.Load() {
+		return "", func() {}
+	}
+
+	exported := zxdgExporterV2ExportToplevelReq(wl.xdgExporterV2, w.platform.wl.surface)
+	if exported == 0 {
+		return "", func() {}
+	}
+
+	var handle string
+	if err := wlAddDispatcher(exported, func(proxy uintptr, opcode uint32, args []wlArg) {
+		if opcode == zxdgExportedV2EventHandle && len(args) >= 1 {
+			handle = args[0].String()
+		}
+	}); err != nil {
+		zxdgExportedV2DestroyReq(exported)
+		return "", func() {}
+	}
+
+	rec := &wlExportedHandle{proxy: exported}
+	if w.platform.wl.exportedHandles == nil {
+		w.platform.wl.exportedHandles = map[*wlExportedHandle]struct{}{}
+	}
+	w.platform.wl.exportedHandles[rec] = struct{}{}
+
+	if wlDisplayRoundtrip(wl.display) < 0 {
+		w.wlReleaseExportedHandle(rec)
+		return "", func() {}
+	}
+	// If the window unmapped/destroyed during roundtrip, rec was already invalidated.
+	if _, alive := w.platform.wl.exportedHandles[rec]; !alive {
+		return "", func() {}
+	}
+	if handle == "" {
+		w.wlReleaseExportedHandle(rec)
+		return "", func() {}
+	}
+	return handle, func() { w.wlReleaseExportedHandle(rec) }
+}
+
+func (w *Window) wlReleaseExportedHandle(rec *wlExportedHandle) {
+	if w == nil || rec == nil {
+		return
+	}
+	if _, ok := w.platform.wl.exportedHandles[rec]; !ok {
+		return
+	}
+	delete(w.platform.wl.exportedHandles, rec)
+	proxy := rec.proxy
+	rec.proxy = 0
+	if proxy != 0 && _glfw.platformWindow.wl.display != 0 {
+		zxdgExportedV2DestroyReq(proxy)
+		_ = wlFlushDisplay()
+	}
+}
+
+func (w *Window) wlDestroyExportedHandles() {
+	if w == nil || len(w.platform.wl.exportedHandles) == 0 {
+		return
+	}
+	display := _glfw.platformWindow.wl.display
+	for rec := range w.platform.wl.exportedHandles {
+		delete(w.platform.wl.exportedHandles, rec)
+		proxy := rec.proxy
+		rec.proxy = 0
+		if proxy != 0 && display != 0 {
+			zxdgExportedV2DestroyReq(proxy)
+		}
+	}
 }
 
 func (w *Window) wlSetWindowMonitor(monitor *Monitor, xpos, ypos, width, height, refreshRate int) error {

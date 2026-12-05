@@ -31,6 +31,7 @@ const (
 	wlSupportedXdgOutputMgrVersion    uint32 = 3
 	wlSupportedRelPointerMgrVersion   uint32 = 1
 	wlSupportedPtrConstraintsVersion  uint32 = 1
+	wlSupportedXdgExporterV2Version   uint32 = 1
 )
 
 // wlNegotiateVersion returns the safe bind version:
@@ -110,7 +111,7 @@ func wlHandleRegistryEvent(proxy uintptr, opcode uint32, args []wlArg) {
 			}
 		case "wl_data_device_manager":
 			if wl.dataDeviceManager == 0 {
-				wl.dataDeviceManager, _ = wlBindGlobal(name, version, wlDataDeviceManagerInterface, wlSupportedDataDeviceMgrVersion)
+				wl.dataDeviceManager, wl.dataDeviceManagerVersion = wlBindGlobal(name, version, wlDataDeviceManagerInterface, wlSupportedDataDeviceMgrVersion)
 				if wl.dataDeviceManager != 0 && wl.seat.proxy != 0 && wl.seat.data.device == 0 {
 					wlInitDataDevice()
 				}
@@ -165,6 +166,10 @@ func wlHandleRegistryEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		case "zwp_pointer_constraints_v1":
 			if wl.pointerConstraints == 0 {
 				wl.pointerConstraints, _ = wlBindGlobal(name, version, wl.ext.zwpPointerConstraintsV1, wlSupportedPtrConstraintsVersion)
+			}
+		case "zxdg_exporter_v2":
+			if wl.xdgExporterV2 == 0 {
+				wl.xdgExporterV2, _ = wlBindGlobal(name, version, wl.ext.zxdgExporterV2, wlSupportedXdgExporterV2Version)
 			}
 		case "wl_output":
 			wlAddOutput(name, version)
@@ -306,6 +311,10 @@ func wlPlatformTerminate() error {
 	wlOnSeatRemoved()
 	wlDestroyAllOutputs()
 
+	if wl.xdgExporterV2 != 0 {
+		zxdgExporterV2DestroyReq(wl.xdgExporterV2)
+		wl.xdgExporterV2 = 0
+	}
 	if wl.pointerConstraints != 0 {
 		wlMarshalDestroy(wl.pointerConstraints, zwpPointerConstraintsDestroy)
 		wl.pointerConstraints = 0
@@ -352,6 +361,7 @@ func wlPlatformTerminate() error {
 		wlDestroyProxy(wl.dataDeviceManager)
 		wl.dataDeviceManager = 0
 	}
+	wl.dataDeviceManagerVersion = 0
 	if wl.shm != 0 {
 		if wlProxyGetVersion(wl.shm) >= 2 {
 			wlMarshalDestroy(wl.shm, wlShmRelease)

@@ -326,3 +326,6 @@ func (w *remoteWindow) SetAccessibilityHandlers(children func() uintptr, hitTest
 func (w *remoteWindow) SetGetObjectHandler(func(wparam, lparam uintptr) (uintptr, bool)) {}
 func (w *remoteWindow) MouseDownEvent() uintptr                                          { return 0 }
 func (w *remoteWindow) CancelMousePress()                                                {}
+func (w *remoteWindow) ExportWaylandHandle() (string, func())                            { return "", func() {} }
+func (w *remoteWindow) StartWaylandDrag([]DragOffer, func(bool)) error                   { return ErrDragUnsupported }
+func (w *remoteWindow) ActivateWithToken(string) bool                                    { return false }

@@ -95,6 +95,8 @@ func TestBuildExtensionInterfaces(t *testing.T) {
 		{ext.zwpPointerConstraintsV1, "zwp_pointer_constraints_v1", 1, 3, 0},
 		{ext.zwpLockedPointerV1, "zwp_locked_pointer_v1", 1, 3, 2},
 		{ext.zwpConfinedPointerV1, "zwp_confined_pointer_v1", 1, 2, 2},
+		{ext.zxdgExporterV2, "zxdg_exporter_v2", 1, 2, 0},
+		{ext.zxdgExportedV2, "zxdg_exported_v2", 1, 1, 1},
 	}
 
 	for _, c := range checks {

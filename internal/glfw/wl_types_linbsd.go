@@ -54,6 +54,7 @@ type wlSerialState struct {
 	lastPointerButton     uint32
 	lastPointerButtonSeat uintptr
 	lastPointerButtonWin  *Window
+	pressedButtons        map[uint32]struct{}
 	lastKeyboardEnter     uint32
 	lastKeySerial         uint32
 	lastTouchDown         uint32
@@ -149,6 +150,19 @@ type wlDropQueue struct {
 	items []wlCompletedDrop
 }
 
+// wlOutboundDrag holds the active outbound Wayland drag-and-drop session
+// initiated via wl_data_device.start_drag.
+type wlOutboundDrag struct {
+	source        uintptr // wl_data_source
+	syncCallback  uintptr // wl_callback from post-start_drag wl_display.sync
+	syncDone      bool
+	window        *Window
+	offers        map[string][]byte
+	dropPerformed bool
+	action        uint32
+	onEnd         func(dropped bool)
+}
+
 // wlDataState holds wl_data_device clipboard and drag-and-drop state.
 type wlDataState struct {
 	device             uintptr // wl_data_device
@@ -156,6 +170,8 @@ type wlDataState struct {
 	selectionOffer     uintptr // wl_data_offer (current remote clipboard offer)
 	selectionOfferMIME []string
 	clipboardText      string
+
+	activeDrag *wlOutboundDrag
 
 	dragOffer     uintptr // wl_data_offer (active DnD offer)
 	dragOfferMIME []string
@@ -301,6 +317,12 @@ type wlCursorState struct {
 	scale      int
 }
 
+// wlExportedHandle uniquely identifies one zxdg_exported_v2 export so pointer
+// address reuse after window hide/re-export cannot release a newer handle.
+type wlExportedHandle struct {
+	proxy uintptr
+}
+
 // wlWindowState holds per-window Wayland state embedded in platformWindowState.
 type wlWindowState struct {
 	surface         uintptr // wl_surface
@@ -312,6 +334,7 @@ type wlWindowState struct {
 	eglWindow       uintptr // wl_egl_window
 	frameCallback   uintptr // wl_callback
 	activationToken uintptr // xdg_activation_token_v1
+	exportedHandles map[*wlExportedHandle]struct{}
 
 	title string
 	appID string
@@ -380,9 +403,10 @@ type wlLibraryState struct {
 	compositor         uintptr // wl_compositor
 	compositorVersion  uint32
 	subcompositor      uintptr // wl_subcompositor
-	shm                uintptr // wl_shm
-	dataDeviceManager  uintptr // wl_data_device_manager
-	xdgWmBase          uintptr // xdg_wm_base
+	shm                      uintptr // wl_shm
+	dataDeviceManager        uintptr // wl_data_device_manager
+	dataDeviceManagerVersion uint32
+	xdgWmBase                uintptr // xdg_wm_base
 	xdgWmBaseVersion   uint32
 	decorationManager  uintptr // zxdg_decoration_manager_v1
 	fractionalScaleMgr uintptr // wp_fractional_scale_manager_v1
@@ -393,6 +417,7 @@ type wlLibraryState struct {
 	xdgOutputMgr       uintptr // zxdg_output_manager_v1
 	relativePointerMgr uintptr // zwp_relative_pointer_manager_v1
 	pointerConstraints uintptr // zwp_pointer_constraints_v1
+	xdgExporterV2      uintptr // zxdg_exporter_v2
 
 	// Anonymous mmap arena and built extension wl_interface pointers.
 	arena *wlArena

@@ -12,3 +12,6 @@ go.work.sum
 !dummy.fxc
 *.metallib
 !dummy.metallib
+
+# Nix: direnv's cache of the flake's shell.
+/.direnv/

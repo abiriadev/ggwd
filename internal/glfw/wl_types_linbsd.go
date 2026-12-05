@@ -195,12 +195,12 @@ type wlSeatState struct {
 	confinedPointer uintptr // zwp_confined_pointer_v1
 	cursorShapeDev  uintptr // wp_cursor_shape_device_v1
 
-	pointerFocus      *Window
-	pointerTarget     wlSurfaceTarget
-	pointerX          float64 // surface-local logical coordinates
-	pointerY          float64
-	pointerMods       ModifierKey
-	pointerEnterSer   uint32
+	pointerFocus          *Window
+	pointerTarget         wlSurfaceTarget
+	pointerX              float64 // surface-local logical coordinates
+	pointerY              float64
+	pointerMods           ModifierKey
+	pointerEnterSer       uint32
 	pointerFrameAxis      [2]float64
 	pointerAxisDisc       [2]int32
 	pointerAxisVal120     [2]int32
@@ -318,10 +318,10 @@ type wlWindowState struct {
 
 	// Client-area dimensions: logicalWidth/Height are in Wayland logical units
 	// (excluding CSD); fbWidth/Height are buffer pixels.
-	logicalWidth   int
-	logicalHeight  int
-	fbWidth        int
-	fbHeight       int
+	logicalWidth       int
+	logicalHeight      int
+	fbWidth            int
+	fbHeight           int
 	pendingWidth       int
 	pendingHeight      int
 	pendingStates      uint32 // bitmask of xdg_toplevel_state
@@ -334,15 +334,15 @@ type wlWindowState struct {
 	bufferScale        int32
 	contentScale       float64
 
-	visible            bool
-	mapped             atomic.Bool
-	configured         atomic.Bool
-	maximized          bool
-	fullscreen         bool
-	activated          bool
-	suspended          atomic.Bool
-	resizing           bool
-	transparent        bool
+	visible               bool
+	mapped                atomic.Bool
+	configured            atomic.Bool
+	maximized             bool
+	fullscreen            bool
+	activated             bool
+	suspended             atomic.Bool
+	resizing              bool
+	transparent           bool
 	serverDecorated       bool
 	decorationMode        uint32 // zxdg_toplevel_decoration_v1_mode
 	pendingDecorationMode uint32

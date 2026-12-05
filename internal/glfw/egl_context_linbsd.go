@@ -19,13 +19,15 @@ import (
 const (
 	_EGL_PLATFORM_WAYLAND_KHR = 0x31D8
 	_EGL_PRESENT_OPAQUE_EXT   = 0x31DF
+	_EGL_HEIGHT               = 0x3056
+	_EGL_WIDTH                = 0x3057
 )
 
-// EGL 1.5 entry points whose attribute list uses EGLAttrib (pointer-sized,
-// uintptr) rather than EGLint (int32). Kept as package vars because
+// EGL 1.5 / optional entry points kept as package vars because
 // platformLibraryContextState is frozen in x11_platform_linbsd.go.
 var (
 	eglGetPlatformDisplay func(platform uint32, nativeDisplay uintptr, attribList *uintptr) uintptr
+	eglQuerySurface       func(display, surface uintptr, attribute int32, value *int32) bool
 )
 
 // wlLoadEGL lazily loads libwayland-egl.so.1.
@@ -216,7 +218,26 @@ func swapBuffersEGL(window *Window) error {
 		if !window.wlCanPresentNow() || window.context.platform.egl.surface == _EGL_NO_SURFACE {
 			return nil
 		}
-		window.wlArmFrameCallback()
+		if window.platform.wl.hasPendingBufferScale && window.platform.wl.surface != 0 {
+			bs := window.platform.wl.pendingBufferScale
+			if bs < 1 {
+				bs = 1
+			}
+			apply := true
+			if bs > 1 && eglQuerySurface != nil {
+				var sw, sh int32
+				if eglQuerySurface(egl.display, window.context.platform.egl.surface, _EGL_WIDTH, &sw) &&
+					eglQuerySurface(egl.display, window.context.platform.egl.surface, _EGL_HEIGHT, &sh) &&
+					sw > 0 && sh > 0 {
+					apply = (sw%bs == 0 && sh%bs == 0)
+				}
+			}
+			if apply {
+				wlSurfaceSetBufferScaleReq(window.platform.wl.surface, bs)
+				window.platform.wl.hasPendingBufferScale = false
+				window.platform.wl.pendingBufferScale = 0
+			}
+		}
 		if !egl.SwapBuffers(egl.display, window.context.platform.egl.surface) {
 			return fmt.Errorf("glfw: egl: failed to swap buffers: %s: %w", getEGLErrorString(egl.GetError()), PlatformError)
 		}
@@ -376,6 +397,7 @@ func initEGL() error {
 			}
 		}
 		registerOptional(&eglGetPlatformDisplay, "eglGetPlatformDisplay")
+		registerOptional(&eglQuerySurface, "eglQuerySurface")
 		registerOptional(&egl.GetPlatformDisplayEXT, "eglGetPlatformDisplayEXT")
 		registerOptional(&egl.CreatePlatformWindowSurfaceEXT, "eglCreatePlatformWindowSurfaceEXT")
 	}

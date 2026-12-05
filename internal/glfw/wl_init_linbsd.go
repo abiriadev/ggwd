@@ -225,9 +225,11 @@ func wlPlatformInit() (err error) {
 	wl.ext = buildExtensionInterfaces(arena)
 
 	wl.dispatchers = map[uintptr]wlEventHandler{}
+	wl.msgArgCounts = map[uintptr]int{}
 	wl.surfaces = map[uintptr]wlSurfaceTarget{}
 	wl.monitorsByOutput = map[uintptr]*Monitor{}
 	wl.monitorsByName = map[uint32]*Monitor{}
+	wl.monitorsByXdgOutput = map[uintptr]*Monitor{}
 	wlInitCursorThemeDefaults()
 
 	// Passing NULL (0) lets libwayland-client follow standard WAYLAND_SOCKET /
@@ -375,10 +377,13 @@ func wlPlatformTerminate() error {
 
 	clear(wl.dispatchers)
 	wl.dispatchers = nil
+	clear(wl.msgArgCounts)
+	wl.msgArgCounts = nil
 	clear(wl.surfaces)
 	wl.surfaces = nil
 	wl.monitorsByOutput = nil
 	wl.monitorsByName = nil
+	wl.monitorsByXdgOutput = nil
 	wl.dispatchErr = nil
 	wl.disabledCursorWindow = nil
 

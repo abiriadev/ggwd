@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	wlClipboardReadTimeout = 500 * time.Millisecond
-	wlClipboardMaxBytes    = 16 << 20 // 16 MiB
+	wlClipboardReadTimeout  = 500 * time.Millisecond
+	wlClipboardWriteTimeout = 5 * time.Second
+	wlClipboardMaxBytes     = 16 << 20 // 16 MiB
 )
 
 var wlClipboardMIMEPriority = []string{
@@ -24,13 +25,6 @@ var wlClipboardMIMEPriority = []string{
 	"UTF8_STRING",
 	"text/plain",
 }
-
-// wlDataSourcePayloads holds immutable payload snapshots per active wl_data_source
-// so send goroutines never race with subsequent wlSetClipboardString calls.
-var (
-	wlDataSourcePayloads map[uintptr][]byte
-	wlOfferActions       map[uintptr]uint32
-)
 
 // wlSelectClipboardMIME picks the highest-priority supported text MIME type.
 func wlSelectClipboardMIME(mimes []string) (string, bool) {
@@ -81,25 +75,38 @@ func wlDestroyDataDevice() {
 	data.dragEntered = false
 	data.dragPaths = nil
 
+	data.generation++
+	for offer := range data.pendingDropOffers {
+		if offer != 0 {
+			wlDataOfferDestroyReq(offer)
+		}
+	}
+	data.pendingDropOffers = nil
+	if q := data.completedDrops; q != nil {
+		q.mu.Lock()
+		q.items = nil
+		q.mu.Unlock()
+	}
+
 	for offer := range data.offerMIMEs {
 		if offer != 0 {
 			wlDataOfferDestroyReq(offer)
 		}
 	}
 	data.offerMIMEs = nil
-	wlOfferActions = nil
+	data.offerActions = nil
 
 	if data.selectionSource != 0 {
-		delete(wlDataSourcePayloads, data.selectionSource)
+		delete(data.sourcePayloads, data.selectionSource)
 		wlDataSourceDestroyReq(data.selectionSource)
 		data.selectionSource = 0
 	}
-	for src := range wlDataSourcePayloads {
+	for src := range data.sourcePayloads {
 		if src != 0 {
 			wlDataSourceDestroyReq(src)
 		}
 	}
-	wlDataSourcePayloads = nil
+	data.sourcePayloads = nil
 
 	if data.device != 0 {
 		wlDataDeviceReleaseReq(data.device)
@@ -159,10 +166,10 @@ func wlHandleDataOfferEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		if proxy == data.dragOffer {
 			data.dragAction = action
 		} else {
-			if wlOfferActions == nil {
-				wlOfferActions = map[uintptr]uint32{}
+			if data.offerActions == nil {
+				data.offerActions = map[uintptr]uint32{}
 			}
-			wlOfferActions[proxy] = action
+			data.offerActions[proxy] = action
 		}
 	}
 }
@@ -198,13 +205,13 @@ func wlHandleDataDeviceEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		if data.selectionOffer != 0 && data.selectionOffer != offer {
 			wlDataOfferDestroyReq(data.selectionOffer)
 			delete(data.offerMIMEs, data.selectionOffer)
-			delete(wlOfferActions, data.selectionOffer)
+			delete(data.offerActions, data.selectionOffer)
 		}
 		data.selectionOffer = offer
 		if offer != 0 {
 			data.selectionOfferMIME = data.offerMIMEs[offer]
 			delete(data.offerMIMEs, offer)
-			delete(wlOfferActions, offer)
+			delete(data.offerActions, offer)
 		} else {
 			data.selectionOfferMIME = nil
 		}
@@ -228,8 +235,8 @@ func wlHandleDataDeviceEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		if offer != 0 {
 			mimes = data.offerMIMEs[offer]
 			delete(data.offerMIMEs, offer)
-			action = wlOfferActions[offer]
-			delete(wlOfferActions, offer)
+			action = data.offerActions[offer]
+			delete(data.offerActions, offer)
 		}
 		data.dragOffer = offer
 		data.dragOfferMIME = mimes
@@ -318,27 +325,99 @@ func wlHandleDataDeviceEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		if offer == 0 {
 			return
 		}
-		defer wlDataOfferDestroyReq(offer)
-
 		if w == nil || !entered {
+			wlDataOfferDestroyReq(offer)
 			return
 		}
 
-		raw, err := wlReadDataOffer(offer, "text/uri-list", wlClipboardReadTimeout)
-		if action != wlDataDeviceManagerDndActionNone {
-			wlDataOfferFinishReq(offer)
+		// Start the pipe transfer asynchronously so we never block inside a
+		// libwayland dispatch callback (and never deadlock intra-process drops).
+		var fds [2]int
+		if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil {
+			wlDataOfferDestroyReq(offer)
+			if f := w.native.drag; f != nil {
+				f(DragEnded, px, py, nil)
+			}
+			return
+		}
+		readFD, writeFD := fds[0], fds[1]
+		wlDataOfferReceiveReq(offer, "text/uri-list", int32(writeFD))
+		_ = unix.Close(writeFD)
+		_ = wlFlushDisplay()
+
+		if data.pendingDropOffers == nil {
+			data.pendingDropOffers = map[uintptr]struct{}{}
+		}
+		data.pendingDropOffers[offer] = struct{}{}
+		if data.completedDrops == nil {
+			data.completedDrops = &wlDropQueue{}
+		}
+		q := data.completedDrops
+		gen := data.generation
+
+		go func() {
+			defer unix.Close(readFD)
+			raw, err := wlReadPipeUntil(readFD, time.Now().Add(wlClipboardReadTimeout))
+			q.mu.Lock()
+			q.items = append(q.items, wlCompletedDrop{
+				generation: gen,
+				window:     w,
+				offer:      offer,
+				action:     action,
+				px:         px,
+				py:         py,
+				raw:        raw,
+				err:        err,
+			})
+			q.mu.Unlock()
+			_ = wlPostEmptyEvent()
+		}()
+	}
+}
+
+// wlDispatchCompletedDrops finishes asynchronously read DnD drops on the main thread.
+func wlDispatchCompletedDrops() {
+	wl := &_glfw.platformWindow.wl
+	data := &wl.seat.data
+	q := data.completedDrops
+	if q == nil {
+		return
+	}
+
+	q.mu.Lock()
+	if len(q.items) == 0 {
+		q.mu.Unlock()
+		return
+	}
+	drops := q.items
+	q.items = nil
+	q.mu.Unlock()
+
+	for _, d := range drops {
+		if d.generation != data.generation || wl.display == 0 {
+			continue
+		}
+		if _, tracked := data.pendingDropOffers[d.offer]; tracked {
+			delete(data.pendingDropOffers, d.offer)
+			if d.action != wlDataDeviceManagerDndActionNone {
+				wlDataOfferFinishReq(d.offer)
+			}
+			wlDataOfferDestroyReq(d.offer)
 		}
 
+		if d.window == nil || !slices.Contains(_glfw.windows, d.window) {
+			continue
+		}
 		var paths []string
-		if err == nil && raw != "" {
-			paths = parseUriList(raw)
+		if d.err == nil && d.raw != "" {
+			paths = parseUriList(d.raw)
 		}
 		if len(paths) > 0 {
-			w.inputCursorPos(px, py, wl.seat.xkbMods)
-			w.inputDrop(paths)
+			d.window.inputCursorPos(d.px, d.py, wl.seat.xkbMods)
+			d.window.inputDrop(paths)
 		}
-		if f := w.native.drag; f != nil {
-			f(DragEnded, px, py, paths)
+		if f := d.window.native.drag; f != nil {
+			f(DragEnded, d.px, d.py, paths)
 		}
 	}
 }
@@ -354,7 +433,7 @@ func wlHandleDataSourceEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		if fd < 0 {
 			return
 		}
-		payload, ok := wlDataSourcePayloads[proxy]
+		payload, ok := data.sourcePayloads[proxy]
 		if !ok {
 			payload = []byte(data.clipboardText)
 		}
@@ -362,7 +441,7 @@ func wlHandleDataSourceEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		go wlWriteAllAndClose(fd, payload)
 
 	case wlDataSourceEventCancelled:
-		delete(wlDataSourcePayloads, proxy)
+		delete(data.sourcePayloads, proxy)
 		if data.selectionSource == proxy {
 			data.selectionSource = 0
 		}
@@ -372,6 +451,13 @@ func wlHandleDataSourceEvent(proxy uintptr, opcode uint32, args []wlArg) {
 
 func wlWriteAllAndClose(fd int, payload []byte) {
 	defer unix.Close(fd)
+	if len(payload) == 0 {
+		return
+	}
+	_ = unix.SetNonblock(fd, true)
+	deadline := time.Now().Add(wlClipboardWriteTimeout)
+	pollFDs := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+
 	for len(payload) > 0 {
 		n, err := unix.Write(fd, payload)
 		if n > 0 {
@@ -379,6 +465,22 @@ func wlWriteAllAndClose(fd int, payload []byte) {
 			continue
 		}
 		if err == unix.EINTR {
+			continue
+		}
+		if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return
+			}
+			ms := int((rem + time.Millisecond - 1) / time.Millisecond)
+			if ms < 1 {
+				ms = 1
+			}
+			pollFDs[0].Revents = 0
+			pn, perr := wlPollWithEINTR(pollFDs[:], ms)
+			if perr != nil || pn <= 0 || pollFDs[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+				return
+			}
 			continue
 		}
 		// EPIPE or other peer closure: abort cleanly.
@@ -448,13 +550,17 @@ func wlReadDataOffer(offer uintptr, mime string, timeout time.Duration) (string,
 		return "", err
 	}
 
+	return wlReadPipeUntil(readFD, deadline)
+}
+
+func wlReadPipeUntil(readFD int, deadline time.Time) (string, error) {
 	if err := unix.SetNonblock(readFD, true); err != nil {
 		return "", fmt.Errorf("glfw: wayland: clipboard nonblock failed: %w", PlatformError)
 	}
 
 	var out []byte
 	var chunk [4096]byte
-	pollFDs := []unix.PollFd{{Fd: int32(readFD), Events: unix.POLLIN}}
+	pollFDs := [1]unix.PollFd{{Fd: int32(readFD), Events: unix.POLLIN}}
 
 	for len(out) < wlClipboardMaxBytes {
 		rem := time.Until(deadline)
@@ -469,7 +575,8 @@ func wlReadDataOffer(offer uintptr, mime string, timeout time.Duration) (string,
 			ms = 1
 		}
 
-		n, err := unix.Poll(pollFDs, ms)
+		pollFDs[0].Revents = 0
+		n, err := unix.Poll(pollFDs[:], ms)
 		if err == unix.EINTR {
 			continue
 		}
@@ -534,16 +641,16 @@ func wlSetClipboardString(str string) error {
 		wlDataSourceOfferReq(src, mime)
 	}
 
-	if wlDataSourcePayloads == nil {
-		wlDataSourcePayloads = map[uintptr][]byte{}
+	if data.sourcePayloads == nil {
+		data.sourcePayloads = map[uintptr][]byte{}
 	}
-	wlDataSourcePayloads[src] = []byte(str)
+	data.sourcePayloads[src] = []byte(str)
 
 	serial := wl.seat.serials.lastInputSerial
 	wlDataDeviceSetSelectionReq(data.device, src, serial)
 
 	if old := data.selectionSource; old != 0 {
-		delete(wlDataSourcePayloads, old)
+		delete(data.sourcePayloads, old)
 		wlDataSourceDestroyReq(old)
 	}
 	data.selectionSource = src

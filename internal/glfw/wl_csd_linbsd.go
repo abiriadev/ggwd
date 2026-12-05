@@ -224,54 +224,10 @@ func wlCSDHitTest(kind wlSurfaceKind, width, height int, x, y float64, resizable
 	return wlCSDHitResult{kind: wlCSDHitNone}
 }
 
-// wlCSDExtraState stores per-window CSD auxiliary state outside the frozen
-// wlWindowState struct (border subsurfaces, active SHM buffers, pointer coords).
-type wlCSDSHMBuffer struct {
-	owner   *wlCSDExtraState
-	pool    uintptr
-	buffer  uintptr
-	data    []byte
-	width   int // buffer pixels
-	height  int // buffer pixels
-	busy    bool
-	retired bool
-}
-
-type wlCSDBorderPart struct {
-	kind       wlSurfaceKind
-	surface    uintptr
-	subsurface uintptr
-	viewport   uintptr
-	shm        *wlCSDSHMBuffer
-	width      int
-	height     int
-}
-
-type wlCSDExtraState struct {
-	titlebarBuf *wlCSDSHMBuffer
-	borders     [3]wlCSDBorderPart // 0=left, 1=right, 2=bottom
-	retired     []*wlCSDSHMBuffer
-	pointerKind wlSurfaceKind
-	pointerX    float64
-	pointerY    float64
-	lastShape   uint32
-}
-
 var (
-	wlCSDExtras = map[*Window]*wlCSDExtraState{}
-
 	wlMemfdOnce sync.Once
 	wlMemfdFn   func(name string, flags uint32) int32
 )
-
-func wlGetCSDExtra(w *Window) *wlCSDExtraState {
-	ex := wlCSDExtras[w]
-	if ex == nil {
-		ex = &wlCSDExtraState{}
-		wlCSDExtras[w] = ex
-	}
-	return ex
-}
 
 func wlCreateSHMFD(size int) (int, error) {
 	if size < 1 {
@@ -397,7 +353,7 @@ func (b *wlCSDSHMBuffer) destroyNow() {
 	}
 }
 
-func (ex *wlCSDExtraState) retireBuffer(b *wlCSDSHMBuffer) {
+func (csd *wlCSDState) retireBuffer(b *wlCSDSHMBuffer) {
 	if b == nil {
 		return
 	}
@@ -406,22 +362,22 @@ func (ex *wlCSDExtraState) retireBuffer(b *wlCSDSHMBuffer) {
 		b.destroyNow()
 		return
 	}
-	if ex != nil {
-		b.owner = ex
-		ex.retired = append(ex.retired, b)
+	if csd != nil {
+		b.owner = csd
+		csd.retired = append(csd.retired, b)
 	}
 }
 
-func (ex *wlCSDExtraState) removeRetired(b *wlCSDSHMBuffer) {
-	if ex == nil || b == nil {
+func (csd *wlCSDState) removeRetired(b *wlCSDSHMBuffer) {
+	if csd == nil || b == nil {
 		return
 	}
-	for i, r := range ex.retired {
+	for i, r := range csd.retired {
 		if r == b {
-			last := len(ex.retired) - 1
-			ex.retired[i] = ex.retired[last]
-			ex.retired[last] = nil
-			ex.retired = ex.retired[:last]
+			last := len(csd.retired) - 1
+			csd.retired[i] = csd.retired[last]
+			csd.retired[last] = nil
+			csd.retired = csd.retired[:last]
 			break
 		}
 	}
@@ -491,7 +447,7 @@ func wlCreateWindowCSD(w *Window) {
 
 func wlCreateCSDBorders(w *Window) {
 	wl := &_glfw.platformWindow.wl
-	ex := wlGetCSDExtra(w)
+	csd := &w.platform.wl.csd
 
 	kinds := [3]wlSurfaceKind{
 		wlSurfaceCSDBorderLeft,
@@ -499,7 +455,7 @@ func wlCreateCSDBorders(w *Window) {
 		wlSurfaceCSDBorderBottom,
 	}
 	for i, kind := range kinds {
-		part := &ex.borders[i]
+		part := &csd.borders[i]
 		if part.surface != 0 {
 			continue
 		}
@@ -543,10 +499,10 @@ func wlCreateCSDBorders(w *Window) {
 }
 
 func wlUpdateCSDBorders(w *Window) {
-	ex := wlCSDExtras[w]
-	if ex == nil {
+	if w == nil || !w.platform.wl.csd.enabled {
 		return
 	}
+	csd := &w.platform.wl.csd
 	logicalW := max(1, w.platform.wl.logicalWidth)
 	logicalH := max(1, w.platform.wl.logicalHeight)
 	showBorders := w.resizable && !w.platform.wl.maximized && !w.platform.wl.fullscreen
@@ -563,8 +519,8 @@ func wlUpdateCSDBorders(w *Window) {
 		{x: -wlCSDResizeBorder, y: logicalH, w: logicalW + 2*wlCSDResizeBorder, h: wlCSDResizeBorder},
 	}
 
-	for i := range ex.borders {
-		part := &ex.borders[i]
+	for i := range csd.borders {
+		part := &csd.borders[i]
 		if part.surface == 0 || part.subsurface == 0 {
 			continue
 		}
@@ -591,7 +547,7 @@ func wlUpdateCSDBorders(w *Window) {
 			// Without wp_viewporter, size the transparent SHM buffer directly.
 			if part.shm == nil || part.shm.width != g.w || part.shm.height != g.h {
 				if part.shm != nil {
-					ex.retireBuffer(part.shm)
+					csd.retireBuffer(part.shm)
 				}
 				shm, err := wlAllocCSDSHMBuffer(g.w, g.h, wlShmFormatARGB8888)
 				if err != nil {
@@ -614,39 +570,8 @@ func wlDestroyWindowCSD(w *Window) {
 	}
 	wl := &_glfw.platformWindow.wl
 
-	if ex := wlCSDExtras[w]; ex != nil {
-		for i := range ex.borders {
-			part := &ex.borders[i]
-			if part.viewport != 0 {
-				wpViewportDestroyReq(part.viewport)
-				part.viewport = 0
-			}
-			if part.subsurface != 0 {
-				wlSubsurfaceDestroyReq(part.subsurface)
-				part.subsurface = 0
-			}
-			if part.surface != 0 {
-				delete(wl.surfaces, part.surface)
-				wlSurfaceDestroyReq(part.surface)
-				part.surface = 0
-			}
-			if part.shm != nil {
-				part.shm.destroyNow()
-				part.shm = nil
-			}
-		}
-		if ex.titlebarBuf != nil {
-			ex.titlebarBuf.destroyNow()
-			ex.titlebarBuf = nil
-		}
-		for _, rb := range ex.retired {
-			rb.owner = nil
-			rb.destroyNow()
-		}
-		ex.retired = nil
-		delete(wlCSDExtras, w)
-	}
-
+	// Destroy the titlebar wl_surface/subsurface BEFORE freeing SHM buffers so
+	// no wl_buffer/wl_shm_pool is unmapped while still attached to a live surface.
 	csd := &w.platform.wl.csd
 	if csd.viewport != 0 {
 		wpViewportDestroyReq(csd.viewport)
@@ -661,18 +586,40 @@ func wlDestroyWindowCSD(w *Window) {
 		wlSurfaceDestroyReq(csd.surface)
 		csd.surface = 0
 	}
-	if csd.buffer != 0 {
-		wlBufferDestroyReq(csd.buffer)
-		csd.buffer = 0
+
+	for i := range csd.borders {
+		part := &csd.borders[i]
+		if part.viewport != 0 {
+			wpViewportDestroyReq(part.viewport)
+			part.viewport = 0
+		}
+		if part.subsurface != 0 {
+			wlSubsurfaceDestroyReq(part.subsurface)
+			part.subsurface = 0
+		}
+		if part.surface != 0 {
+			delete(wl.surfaces, part.surface)
+			wlSurfaceDestroyReq(part.surface)
+			part.surface = 0
+		}
+		if part.shm != nil {
+			part.shm.destroyNow()
+			part.shm = nil
+		}
+		part.width = 0
+		part.height = 0
 	}
-	if csd.shmPool != 0 {
-		wlShmPoolDestroyReq(csd.shmPool)
-		csd.shmPool = 0
+	for i := range csd.titlebarBufs {
+		if csd.titlebarBufs[i] != nil {
+			csd.titlebarBufs[i].destroyNow()
+			csd.titlebarBufs[i] = nil
+		}
 	}
-	if len(csd.shmData) > 0 {
-		_ = unix.Munmap(csd.shmData)
-		csd.shmData = nil
+	for _, rb := range csd.retired {
+		rb.owner = nil
+		rb.destroyNow()
 	}
+	csd.retired = nil
 	csd.enabled = false
 	csd.width = 0
 	csd.height = 0
@@ -680,6 +627,7 @@ func wlDestroyWindowCSD(w *Window) {
 	csd.dirty = false
 	csd.hoveredButton = wlCSDButtonNone
 	csd.pressedButton = wlCSDButtonNone
+	csd.lastShape = 0
 }
 
 func wlUpdateWindowCSD(w *Window) {
@@ -712,7 +660,6 @@ func wlRenderCSDTitlebar(w *Window) {
 	}
 
 	csd := &w.platform.wl.csd
-	ex := wlGetCSDExtra(w)
 
 	logicalW := max(1, w.platform.wl.logicalWidth)
 	logicalH := wlCSDTitlebarHeight
@@ -724,18 +671,44 @@ func wlRenderCSDTitlebar(w *Window) {
 	bufW := logicalW * scale
 	bufH := logicalH * scale
 
-	buf := ex.titlebarBuf
-	if buf == nil || buf.busy || buf.width != bufW || buf.height != bufH {
-		if buf != nil {
-			ex.retireBuffer(buf)
+	// Double-buffer titlebar SHM slots so hover/press/activation redraws at the
+	// same dimensions reuse a free buffer instead of calling memfd_create+mmap.
+	var buf *wlCSDSHMBuffer
+	for i := range csd.titlebarBufs {
+		cand := csd.titlebarBufs[i]
+		if cand != nil && !cand.busy && cand.width == bufW && cand.height == bufH {
+			buf = cand
+			break
+		}
+	}
+	if buf == nil {
+		slot := -1
+		for i := range csd.titlebarBufs {
+			if csd.titlebarBufs[i] == nil {
+				slot = i
+				break
+			}
+		}
+		if slot < 0 {
+			// Prefer replacing a non-busy mismatched-size buffer first.
+			for i := range csd.titlebarBufs {
+				if !csd.titlebarBufs[i].busy {
+					slot = i
+					break
+				}
+			}
+			if slot < 0 {
+				slot = 0
+			}
+			csd.retireBuffer(csd.titlebarBufs[slot])
+			csd.titlebarBufs[slot] = nil
 		}
 		var err error
 		buf, err = wlAllocCSDSHMBuffer(bufW, bufH, wlShmFormatARGB8888)
 		if err != nil {
-			ex.titlebarBuf = nil
 			return
 		}
-		ex.titlebarBuf = buf
+		csd.titlebarBufs[slot] = buf
 	}
 
 	wlDrawCSDTitlebarPixels(
@@ -937,11 +910,11 @@ func wlCursorShapeToStandardCursor(shape uint32) StandardCursor {
 }
 
 func wlCSDSetCursorShape(w *Window, serial uint32, shape uint32) {
-	ex := wlGetCSDExtra(w)
-	if ex.lastShape == shape && serial == 0 {
+	csd := &w.platform.wl.csd
+	if csd.lastShape == shape && serial == 0 {
 		return
 	}
-	ex.lastShape = shape
+	csd.lastShape = shape
 	wl := &_glfw.platformWindow.wl
 	seat := &wl.seat
 	if seat.cursorShapeDev == 0 && wl.cursorShapeMgr != 0 && seat.pointer != 0 {
@@ -963,11 +936,10 @@ func wlCSDPartSize(w *Window, kind wlSurfaceKind) (int, int) {
 	if kind == wlSurfaceCSDTitlebar {
 		return max(1, w.platform.wl.logicalWidth), wlCSDTitlebarHeight
 	}
-	if ex := wlCSDExtras[w]; ex != nil {
-		for i := range ex.borders {
-			if ex.borders[i].kind == kind {
-				return max(1, ex.borders[i].width), max(1, ex.borders[i].height)
-			}
+	csd := &w.platform.wl.csd
+	for i := range csd.borders {
+		if csd.borders[i].kind == kind {
+			return max(1, csd.borders[i].width), max(1, csd.borders[i].height)
 		}
 	}
 	return max(1, w.platform.wl.logicalWidth), max(1, w.platform.wl.logicalHeight)
@@ -979,10 +951,10 @@ func wlCSDHandlePointerEnter(w *Window, kind wlSurfaceKind, serial uint32, x, y 
 	if w == nil || !w.platform.wl.csd.enabled {
 		return
 	}
-	ex := wlGetCSDExtra(w)
-	ex.pointerKind = kind
-	ex.pointerX = x
-	ex.pointerY = y
+	csd := &w.platform.wl.csd
+	csd.pointerKind = kind
+	csd.pointerX = x
+	csd.pointerY = y
 
 	pw, ph := wlCSDPartSize(w, kind)
 	hit := wlCSDHitTest(kind, pw, ph, x, y, w.resizable, w.platform.wl.maximized, w.platform.wl.wmCapabilities)
@@ -993,8 +965,8 @@ func wlCSDHandlePointerEnter(w *Window, kind wlSurfaceKind, serial uint32, x, y 
 	}
 	wlCSDSetCursorShape(w, serial, shape)
 
-	if w.platform.wl.csd.hoveredButton != hit.button {
-		w.platform.wl.csd.hoveredButton = hit.button
+	if csd.hoveredButton != hit.button {
+		csd.hoveredButton = hit.button
 		wlRenderCSDTitlebar(w)
 	}
 }
@@ -1003,12 +975,11 @@ func wlCSDHandlePointerLeave(w *Window, kind wlSurfaceKind, serial uint32) {
 	if w == nil || !w.platform.wl.csd.enabled {
 		return
 	}
-	if ex := wlCSDExtras[w]; ex != nil {
-		ex.lastShape = 0
-	}
-	changed := w.platform.wl.csd.hoveredButton != wlCSDButtonNone || w.platform.wl.csd.pressedButton != wlCSDButtonNone
-	w.platform.wl.csd.hoveredButton = wlCSDButtonNone
-	w.platform.wl.csd.pressedButton = wlCSDButtonNone
+	csd := &w.platform.wl.csd
+	csd.lastShape = 0
+	changed := csd.hoveredButton != wlCSDButtonNone || csd.pressedButton != wlCSDButtonNone
+	csd.hoveredButton = wlCSDButtonNone
+	csd.pressedButton = wlCSDButtonNone
 	if changed {
 		wlRenderCSDTitlebar(w)
 	}
@@ -1018,10 +989,10 @@ func wlCSDHandlePointerMotion(w *Window, kind wlSurfaceKind, time uint32, x, y f
 	if w == nil || !w.platform.wl.csd.enabled {
 		return
 	}
-	ex := wlGetCSDExtra(w)
-	ex.pointerKind = kind
-	ex.pointerX = x
-	ex.pointerY = y
+	csd := &w.platform.wl.csd
+	csd.pointerKind = kind
+	csd.pointerX = x
+	csd.pointerY = y
 
 	pw, ph := wlCSDPartSize(w, kind)
 	hit := wlCSDHitTest(kind, pw, ph, x, y, w.resizable, w.platform.wl.maximized, w.platform.wl.wmCapabilities)
@@ -1032,8 +1003,8 @@ func wlCSDHandlePointerMotion(w *Window, kind wlSurfaceKind, time uint32, x, y f
 	}
 	wlCSDSetCursorShape(w, 0, shape)
 
-	if w.platform.wl.csd.hoveredButton != hit.button {
-		w.platform.wl.csd.hoveredButton = hit.button
+	if csd.hoveredButton != hit.button {
+		csd.hoveredButton = hit.button
 		wlRenderCSDTitlebar(w)
 	}
 }
@@ -1045,9 +1016,9 @@ func wlCSDHandlePointerButton(w *Window, kind wlSurfaceKind, serial, time, butto
 	if button != wlEvdevBtnLeft {
 		return
 	}
-	ex := wlGetCSDExtra(w)
+	csd := &w.platform.wl.csd
 	pw, ph := wlCSDPartSize(w, kind)
-	hit := wlCSDHitTest(kind, pw, ph, ex.pointerX, ex.pointerY, w.resizable, w.platform.wl.maximized, w.platform.wl.wmCapabilities)
+	hit := wlCSDHitTest(kind, pw, ph, csd.pointerX, csd.pointerY, w.resizable, w.platform.wl.maximized, w.platform.wl.wmCapabilities)
 
 	seat := _glfw.platformWindow.wl.seat.proxy
 	toplevel := w.platform.wl.xdgToplevel
@@ -1060,22 +1031,21 @@ func wlCSDHandlePointerButton(w *Window, kind wlSurfaceKind, serial, time, butto
 				wlDisplayFlush(_glfw.platformWindow.wl.display)
 			}
 		case wlCSDHitClose, wlCSDHitMaximize, wlCSDHitMinimize:
-			if w.platform.wl.csd.pressedButton != hit.button {
-				w.platform.wl.csd.pressedButton = hit.button
+			if csd.pressedButton != hit.button {
+				csd.pressedButton = hit.button
 				wlRenderCSDTitlebar(w)
 			}
 		case wlCSDHitTitlebar:
-			csd := &w.platform.wl.csd
-			dx := math.Abs(ex.pointerX - csd.lastClickX)
-			dy := math.Abs(ex.pointerY - csd.lastClickY)
+			dx := math.Abs(csd.pointerX - csd.lastClickX)
+			dy := math.Abs(csd.pointerY - csd.lastClickY)
 			if csd.lastClickTime != 0 && time-csd.lastClickTime <= wlCSDDoubleClickMS && dx <= 5 && dy <= 5 {
 				csd.lastClickTime = 0
 				w.wlTitlebarDoubleClick()
 				return
 			}
 			csd.lastClickTime = time
-			csd.lastClickX = ex.pointerX
-			csd.lastClickY = ex.pointerY
+			csd.lastClickX = csd.pointerX
+			csd.lastClickY = csd.pointerY
 			if toplevel != 0 && seat != 0 {
 				xdgToplevelMoveReq(toplevel, seat, serial)
 				wlDisplayFlush(_glfw.platformWindow.wl.display)

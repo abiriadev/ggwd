@@ -15,10 +15,10 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	_ "github.com/ebitengine/hideconsole"
 
@@ -220,32 +220,20 @@ func (u *UserInterface) startApp(app App, options *RunOptions) {
 	u.runOptions = options
 }
 
-// systemColorModeInterval is how often the system's color mode is checked for a change: nothing
-// tells of one on every platform.
-const systemColorModeInterval = time.Second
-
 // watchSystemColorMode queues a SystemColorModeEvent whenever the system's color mode changes,
-// until the loop ends. It must start after the platform is initialized on the main thread: on
-// macOS, asking for the color mode first would create the application object on this goroutine's
-// thread.
-func (u *UserInterface) watchSystemColorMode() {
-	last := colormode.SystemColorMode()
-	t := time.NewTicker(systemColorModeInterval)
-	defer t.Stop()
-	for range t.C {
+// until ctx is cancelled or the loop ends. It must start after the platform is initialized on the
+// main thread: on macOS, asking for the color mode first would create the application object on
+// this goroutine's thread.
+func (u *UserInterface) watchSystemColorMode(ctx context.Context) {
+	colormode.Watch(ctx, func(m colormode.ColorMode) {
 		if u.isTerminated() {
 			return
 		}
-		m := colormode.SystemColorMode()
-		if m == last {
-			continue
-		}
-		last = m
 		if u.isRunning() {
 			u.pushEvent(SystemColorModeEvent{Mode: m})
 			u.wakeLoop()
 		}
-	}
+	})
 }
 
 // InitialWindowPosition returns the position to place a window of size (ww, wh) in a monitor of size (mw, mh).

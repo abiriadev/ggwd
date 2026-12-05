@@ -14,7 +14,11 @@
 
 package colormode
 
-import "sync/atomic"
+import (
+	"context"
+	"sync/atomic"
+	"time"
+)
 
 type ColorMode int
 
@@ -39,4 +43,34 @@ func SystemColorMode() ColorMode {
 		return (*f)()
 	}
 	return systemColorMode()
+}
+
+// Watch calls onChange whenever the system color mode changes until ctx is
+// cancelled. Platforms that support push notifications (e.g. XDG Desktop Portal
+// on Linux/BSD) subscribe to signals instead of polling.
+func Watch(ctx context.Context, onChange func(ColorMode)) {
+	last := SystemColorMode()
+	if override.Load() != nil {
+		watchPoll(ctx, time.Second, last, onChange)
+		return
+	}
+	watchSystemColorMode(ctx, last, onChange)
+}
+
+func watchPoll(ctx context.Context, interval time.Duration, last ColorMode, onChange func(ColorMode)) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			m := SystemColorMode()
+			if m == last {
+				continue
+			}
+			last = m
+			onChange(m)
+		}
+	}
 }

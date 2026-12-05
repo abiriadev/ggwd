@@ -15,6 +15,7 @@
 package ui
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"syscall/js"
@@ -1081,7 +1082,9 @@ func (u *UserInterface) runLoop(options *RunOptions, start func() error) error {
 	u.setRunning(true)
 	defer u.setRunning(false)
 	defer host.Terminate()
-	go u.watchSystemColorMode()
+	colorCtx, cancelColorWatch := context.WithCancel(context.Background())
+	defer cancelColorWatch()
+	go u.watchSystemColorMode(colorCtx)
 
 	if err := u.initOnMainThread(options); err != nil {
 		return err

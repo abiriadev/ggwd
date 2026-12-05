@@ -61,6 +61,30 @@ type wlSerialState struct {
 	lastTouchDownWin      *Window
 }
 
+// wlCSDSHMBuffer holds a Wayland SHM pool and buffer used by CSD titlebar and
+// resize borders.
+type wlCSDSHMBuffer struct {
+	owner   *wlCSDState
+	pool    uintptr
+	buffer  uintptr
+	data    []byte
+	width   int // buffer pixels
+	height  int // buffer pixels
+	busy    bool
+	retired bool
+}
+
+// wlCSDBorderPart represents one invisible resize border subsurface.
+type wlCSDBorderPart struct {
+	kind       wlSurfaceKind
+	surface    uintptr
+	subsurface uintptr
+	viewport   uintptr
+	shm        *wlCSDSHMBuffer
+	width      int
+	height     int
+}
+
 // wlCSDState holds the procedural client-side decoration state for a window.
 // The primary wl_surface stays at origin (0, 0), and the title bar subsurface
 // is positioned at (0, -height) with window geometry (0, -height, w, h+height).
@@ -69,18 +93,22 @@ type wlCSDState struct {
 	surface       uintptr // wl_surface
 	subsurface    uintptr // wl_subsurface
 	viewport      uintptr // wp_viewport (optional)
-	buffer        uintptr // wl_buffer
-	shmPool       uintptr // wl_shm_pool
-	shmData       []byte  // mmap'd SHM backing buffer
-	width         int     // logical width
-	height        int     // logical height
-	scale         int     // integer buffer scale for SHM rendering
+	titlebarBufs  [2]*wlCSDSHMBuffer
+	borders       [3]wlCSDBorderPart // 0=left, 1=right, 2=bottom
+	retired       []*wlCSDSHMBuffer
+	width         int // logical width
+	height        int // logical height
+	scale         int // integer buffer scale for SHM rendering
 	dirty         bool
 	hoveredButton int // 0=none, 1=close, 2=maximize, 3=minimize
 	pressedButton int
 	lastClickTime uint32
 	lastClickX    float64
 	lastClickY    float64
+	pointerKind   wlSurfaceKind
+	pointerX      float64
+	pointerY      float64
+	lastShape     uint32
 }
 
 // wlIMEState holds zwp_text_input_v3 state for the active seat.
@@ -99,6 +127,26 @@ type wlIMEState struct {
 	pendingDelBefore  uint32
 	pendingDelAfter   uint32
 	hasPendingDelete  bool
+}
+
+// wlCompletedDrop carries the asynchronously read payload of a Wayland DnD drop
+// back to the main thread so wlHandleDataDeviceEvent never blocks inside a
+// libwayland dispatch callback.
+type wlCompletedDrop struct {
+	generation uint64
+	window     *Window
+	offer      uintptr
+	action     uint32
+	px, py     float64
+	raw        string
+	err        error
+}
+
+// wlDropQueue is a mutex-guarded queue of completed async DnD drops. Held by
+// pointer inside wlDataState so _glfw remains free of embedded lock values.
+type wlDropQueue struct {
+	mu    sync.Mutex
+	items []wlCompletedDrop
 }
 
 // wlDataState holds wl_data_device clipboard and drag-and-drop state.
@@ -120,7 +168,15 @@ type wlDataState struct {
 
 	// offerMIMEs accumulates MIME types advertised by wl_data_offer.offer
 	// before wl_data_device.selection or wl_data_device.enter classifies the offer.
-	offerMIMEs map[uintptr][]string
+	offerMIMEs     map[uintptr][]string
+	offerActions   map[uintptr]uint32
+	sourcePayloads map[uintptr][]byte
+
+	// Async drop completion state (main thread owns pendingDropOffers and
+	// generation; worker goroutines append to completedDrops.items).
+	generation        uint64
+	pendingDropOffers map[uintptr]struct{}
+	completedDrops    *wlDropQueue
 }
 
 // wlSeatState holds input device, xkbcommon, cursor, clipboard, and IME state
@@ -145,12 +201,17 @@ type wlSeatState struct {
 	pointerY          float64
 	pointerMods       ModifierKey
 	pointerEnterSer   uint32
-	pointerFrameAxis  [2]float64
-	pointerAxisDisc   [2]int32
-	pointerAxisVal120 [2]int32
-	pointerAxisStop   [2]bool
-	pointerAxisSrc    uint32
-	pointerHasAxis    bool
+	pointerFrameAxis      [2]float64
+	pointerAxisDisc       [2]int32
+	pointerAxisVal120     [2]int32
+	pointerAxisStop       [2]bool
+	pointerAxisSrc        uint32
+	pointerHasAxis        bool
+	pointerHasAxisSrc     bool
+	scrollFingerActive    bool
+	pointerLastLogicalX   float64
+	pointerLastLogicalY   float64
+	pointerHasLastLogical bool
 
 	keyboardFocus   *Window
 	xkbContext      uintptr
@@ -175,38 +236,55 @@ type wlSeatState struct {
 	repeatNextAt   int64 // UnixNano timestamp for next repeat
 	repeatActive   bool
 
-	cursorSurface   uintptr // wl_surface for software/custom cursors
-	cursorViewport  uintptr // wp_viewport for software cursor (optional)
-	cursorTheme     uintptr // wl_cursor_theme
-	cursorThemeSize int32
-	currentCursor   *Cursor
-	hiddenCursor    bool
+	cursorSurface      uintptr // wl_surface for software/custom cursors
+	cursorViewport     uintptr // wp_viewport for software cursor (optional)
+	cursorTheme        uintptr // wl_cursor_theme
+	cursorThemeSize    int32
+	cursorSurfaceScale int32
+	currentCursor      *Cursor
+	hiddenCursor       bool
 
 	serials wlSerialState
 	data    wlDataState
 	ime     wlIMEState
 }
 
+type wlRawOutputMode struct {
+	width   int
+	height  int
+	refresh int
+}
+
 // wlMonitorState holds per-output Wayland state embedded in platformMonitorState.
 type wlMonitorState struct {
-	output        uintptr // wl_output
-	xdgOutput     uintptr // zxdg_output_v1
-	name          uint32  // registry global name
-	version       uint32
-	outputName    string // wl_output.name / zxdg_output.name
-	description   string
-	x, y          int // logical position
-	width, height int // physical pixel mode size
-	logicalW      int // zxdg_output logical size
-	logicalH      int
-	hasLogical    bool
-	refresh       int // Hz
-	physWidthMM   int
-	physHeightMM  int
-	scale         int32 // integer wl_output.scale (default 1)
-	transform     int32
-	currentMode   VidMode
-	done          bool
+	output         uintptr // wl_output
+	xdgOutput      uintptr // zxdg_output_v1
+	name           uint32  // registry global name
+	version        uint32
+	outputName     string // wl_output.name / zxdg_output.name
+	description    string
+	makeName       string
+	modelName      string
+	x, y           int // logical position
+	width, height  int // physical pixel mode size
+	logicalW       int // zxdg_output logical size
+	logicalH       int
+	hasLogical     bool
+	hasXdgPos      bool
+	refresh        int // Hz
+	physWidthMM    int
+	physHeightMM   int
+	scale          int32 // integer wl_output.scale (default 1)
+	transform      int32
+	currentMode    VidMode
+	rawModes       []wlRawOutputMode
+	currentRawW    int
+	currentRawH    int
+	currentRefresh int
+	hasCurrentRaw  bool
+	modes          []*VidMode
+	registered     bool
+	done           bool
 }
 
 // wlCursorState holds per-cursor Wayland state embedded in platformCursorState.
@@ -244,10 +322,11 @@ type wlWindowState struct {
 	logicalHeight  int
 	fbWidth        int
 	fbHeight       int
-	pendingWidth   int
-	pendingHeight  int
-	pendingStates  uint32 // bitmask of xdg_toplevel_state
-	wmCapabilities uint32 // bitmask of xdg_toplevel_wm_capabilities
+	pendingWidth       int
+	pendingHeight      int
+	pendingStates      uint32 // bitmask of xdg_toplevel_state
+	hasPendingToplevel bool
+	wmCapabilities     uint32 // bitmask of xdg_toplevel_wm_capabilities
 
 	// Per-window scale: fractionalScale120 is preferred_scale (120 = 1.0) when
 	// wp_fractional_scale_v1 is active; bufferScale is the integer fallback.
@@ -264,14 +343,19 @@ type wlWindowState struct {
 	suspended          atomic.Bool
 	resizing           bool
 	transparent        bool
-	serverDecorated    bool
-	decorationMode     uint32 // zxdg_toplevel_decoration_v1_mode
-	configureSerial    uint32
-	hasConfigureSerial bool
+	serverDecorated       bool
+	decorationMode        uint32 // zxdg_toplevel_decoration_v1_mode
+	pendingDecorationMode uint32
+	hasPendingDecoration  bool
+	configureSerial       uint32
+	hasConfigureSerial    bool
 
 	// swapMu serializes swapBuffersEGL on the render thread against window
-	// map/unmap/destroy operations on the main thread.
-	swapMu sync.Mutex
+	// resize/map/unmap/destroy operations on the main thread, and guards
+	// deferred buffer_scale application on non-viewporter EGL surfaces.
+	swapMu                sync.Mutex
+	pendingBufferScale    int32
+	hasPendingBufferScale bool
 
 	// Frame callback presentation gate (read from render/loop goroutine).
 	framePending      atomic.Bool
@@ -315,10 +399,12 @@ type wlLibraryState struct {
 	ext   wlExtInterfaces
 
 	// Proxy dispatch and lookup tables.
-	dispatchers      map[uintptr]wlEventHandler
-	surfaces         map[uintptr]wlSurfaceTarget
-	monitorsByOutput map[uintptr]*Monitor
-	monitorsByName   map[uint32]*Monitor
+	dispatchers         map[uintptr]wlEventHandler
+	msgArgCounts        map[uintptr]int
+	surfaces            map[uintptr]wlSurfaceTarget
+	monitorsByOutput    map[uintptr]*Monitor
+	monitorsByName      map[uint32]*Monitor
+	monitorsByXdgOutput map[uintptr]*Monitor
 
 	// Non-blocking pipe used by wlPostEmptyEvent to wake poll(2).
 	emptyEventPipe [2]int

@@ -390,7 +390,9 @@ func (u *glfwBackend) destroyWindowOnMainThread() error {
 
 func (u *UserInterface) loopFrames(start func() error) (err error) {
 	u.setRunning(true)
-	go u.watchSystemColorMode()
+	colorCtx, cancelColorWatch := stdcontext.WithCancel(stdcontext.Background())
+	defer cancelColorWatch()
+	go u.watchSystemColorMode(colorCtx)
 	defer func() {
 		u.setRunning(false)
 		host.Terminate()
@@ -432,6 +434,12 @@ func (u *UserInterface) pumpEvents() error {
 	waitingForFrameCallback := false
 	for _, w := range u.windows {
 		userVisible := w.userVisible.Load()
+		offscreenTarget := !w.settings.isInitWindowVisible() && !userVisible
+		if !userVisible && !offscreenTarget {
+			// A visible window hidden at runtime skips rendering without consuming
+			// wantsFrame(); do not spin PollEvents() while it stays hidden.
+			continue
+		}
 		needsWork := w.context.wantsFrame() || (!w.bufferOnceSwapped && userVisible)
 		if !needsWork {
 			continue
@@ -645,12 +653,13 @@ func (u *UserInterface) updateFrame() error {
 				return
 			}
 
-			if e := w.updateSurfaceWindowState(); e != nil {
+			if isWaylandPlatform() {
+				if w.surface != nil {
+					w.surface.SetWindowState(host.WindowState{Hidden: !present})
+				}
+			} else if e := w.updateSurfaceWindowState(); e != nil {
 				err = e
 				return
-			}
-			if isWaylandPlatform() && w.surface != nil {
-				w.surface.SetWindowState(host.WindowState{Hidden: !present})
 			}
 
 			m, e := w.currentMonitor()
@@ -756,6 +765,18 @@ func (u *UserInterface) updateFrame() error {
 			needsSwapBuffers = true
 			refreshRate = max(refreshRate, f.refreshRate)
 		}
+	}
+	if isWaylandPlatform() && needsSwapBuffers {
+		// Arm wl_surface.frame on the main thread strictly before host.Flush(true)
+		// submits eglSwapBuffers (EGL) or vkQueuePresentKHR (Vulkan), unifying
+		// Wayland frame pacing across both renderers without cross-thread proxies.
+		u.mainThread.Call(func() {
+			for _, f := range frames {
+				if f.presented {
+					f.window.armFrameCallback()
+				}
+			}
+		})
 	}
 	if err := u.pacer.flushCommandsAndWait(needsSwapBuffers, refreshRate); err != nil {
 		return err

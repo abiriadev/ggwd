@@ -146,3 +146,52 @@ func TestCheckGTKSettingsFileNotExist(t *testing.T) {
 		t.Errorf("colormode.CheckGTKSettingsFile(%q): got: %d, want: %d", path, got, want)
 	}
 }
+
+func TestParsePortalSettingChanged(t *testing.T) {
+	testCases := []struct {
+		name      string
+		line      string
+		wantMode  colormode.ColorMode
+		wantMatch bool
+	}{
+		{
+			name:      "dark signal",
+			line:      "/org/freedesktop/portal/desktop: org.freedesktop.portal.Settings.SettingChanged ('org.freedesktop.appearance', 'color-scheme', <uint32 1>)",
+			wantMode:  colormode.Dark,
+			wantMatch: true,
+		},
+		{
+			name:      "light signal",
+			line:      "/org/freedesktop/portal/desktop: org.freedesktop.portal.Settings.SettingChanged ('org.freedesktop.appearance', 'color-scheme', <uint32 2>)",
+			wantMode:  colormode.Light,
+			wantMatch: true,
+		},
+		{
+			name:      "no preference signal",
+			line:      "/org/freedesktop/portal/desktop: org.freedesktop.portal.Settings.SettingChanged ('org.freedesktop.appearance', 'color-scheme', <uint32 0>)",
+			wantMode:  colormode.Unknown,
+			wantMatch: true,
+		},
+		{
+			name:      "unrelated setting",
+			line:      "/org/freedesktop/portal/desktop: org.freedesktop.portal.Settings.SettingChanged ('org.freedesktop.appearance', 'accent-color', <(0.2, 0.4, 0.8)>)",
+			wantMode:  colormode.Unknown,
+			wantMatch: false,
+		},
+		{
+			name:      "non-signal output",
+			line:      "Monitoring signals on object /org/freedesktop/portal/desktop owned by :1.42",
+			wantMode:  colormode.Unknown,
+			wantMatch: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotMode, gotMatch := colormode.ParsePortalSettingChanged(tc.line)
+			if gotMatch != tc.wantMatch || gotMode != tc.wantMode {
+				t.Fatalf("ParsePortalSettingChanged(%q) = (%v, %v), want (%v, %v)", tc.line, gotMode, gotMatch, tc.wantMode, tc.wantMatch)
+			}
+		})
+	}
+}

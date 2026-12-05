@@ -191,6 +191,22 @@ func (a wlArg) ArrayUint32() []uint32 {
 	return out
 }
 
+// ForEachUint32 iterates a wl_array of native-endian uint32 elements without
+// allocating a Go slice copy.
+func (a wlArg) ForEachUint32(fn func(uint32)) {
+	if a.raw == 0 {
+		return
+	}
+	arr := (*wlArray)(unsafe.Pointer(a.raw))
+	if arr.size < 4 || arr.data == 0 {
+		return
+	}
+	src := unsafe.Slice((*uint32)(unsafe.Pointer(arr.data)), arr.size/4)
+	for _, v := range src {
+		fn(v)
+	}
+}
+
 // wlFixedToFloat64 converts a Wayland 24.8 signed fixed-point value to float64.
 func wlFixedToFloat64(f int32) float64 {
 	return float64(f) / 256.0
@@ -332,6 +348,7 @@ var (
 	xkbContextNew                func(flags uint32) uintptr
 	xkbContextUnref              func(ctx uintptr)
 	xkbKeymapNewFromString       func(ctx uintptr, str uintptr, format uint32, flags uint32) uintptr
+	xkbKeymapNewFromBuffer       func(ctx uintptr, buf uintptr, length uintptr, format uint32, flags uint32) uintptr
 	xkbKeymapUnref               func(keymap uintptr)
 	xkbKeymapModGetIndex         func(keymap uintptr, name string) uint32
 	xkbKeymapKeyRepeats          func(keymap uintptr, key uint32) int32
@@ -536,6 +553,9 @@ func initLibXKBCommon() error {
 	purego.RegisterLibFunc(&xkbContextNew, lib, "xkb_context_new")
 	purego.RegisterLibFunc(&xkbContextUnref, lib, "xkb_context_unref")
 	purego.RegisterLibFunc(&xkbKeymapNewFromString, lib, "xkb_keymap_new_from_string")
+	if _, err := purego.Dlsym(lib, "xkb_keymap_new_from_buffer"); err == nil {
+		purego.RegisterLibFunc(&xkbKeymapNewFromBuffer, lib, "xkb_keymap_new_from_buffer")
+	}
 	purego.RegisterLibFunc(&xkbKeymapUnref, lib, "xkb_keymap_unref")
 	purego.RegisterLibFunc(&xkbKeymapModGetIndex, lib, "xkb_keymap_mod_get_index")
 	purego.RegisterLibFunc(&xkbKeymapKeyRepeats, lib, "xkb_keymap_key_repeats")
@@ -661,7 +681,17 @@ func wlGlobalDispatcher(impl, target, opcode, msg, args uintptr) (ret uintptr) {
 
 	var argSlice []wlArg
 	if msg != 0 && args != 0 {
-		if n := wlMessageArgCount(msg); n > 0 {
+		counts := _glfw.platformWindow.wl.msgArgCounts
+		n, ok := counts[msg]
+		if !ok {
+			n = wlMessageArgCount(msg)
+			if counts == nil {
+				counts = map[uintptr]int{}
+				_glfw.platformWindow.wl.msgArgCounts = counts
+			}
+			counts[msg] = n
+		}
+		if n > 0 {
 			argSlice = unsafe.Slice((*wlArg)(unsafe.Pointer(args)), n)
 		}
 	}

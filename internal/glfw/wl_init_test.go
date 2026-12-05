@@ -133,19 +133,14 @@ func TestWLMonitorNameAndID(t *testing.T) {
 
 func TestWLOutputEventStateMachine(t *testing.T) {
 	origGLFW := _glfw
-	origXdg := wlMonitorsByXdgOutput
-	origExtras := wlMonitorExtras
 	defer func() {
 		_glfw = origGLFW
-		wlMonitorsByXdgOutput = origXdg
-		wlMonitorExtras = origExtras
 	}()
 
 	_glfw = library{}
 	_glfw.platformWindow.wl.monitorsByOutput = map[uintptr]*Monitor{}
 	_glfw.platformWindow.wl.monitorsByName = map[uint32]*Monitor{}
-	wlMonitorsByXdgOutput = map[uintptr]*Monitor{}
-	wlMonitorExtras = map[*Monitor]*wlMonitorExtra{}
+	_glfw.platformWindow.wl.monitorsByXdgOutput = map[uintptr]*Monitor{}
 
 	const fakeOut uintptr = 0x1001
 	const fakeXdgOut uintptr = 0x2001
@@ -159,7 +154,7 @@ func TestWLOutputEventStateMachine(t *testing.T) {
 
 	_glfw.platformWindow.wl.monitorsByOutput[fakeOut] = m
 	_glfw.platformWindow.wl.monitorsByName[42] = m
-	wlMonitorsByXdgOutput[fakeXdgOut] = m
+	_glfw.platformWindow.wl.monitorsByXdgOutput[fakeXdgOut] = m
 
 	makeStr := wlCString("Dell Inc.")
 	modelStr := wlCString("U2720Q")

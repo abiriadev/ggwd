@@ -18,16 +18,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Auxiliary package-private input state owned by W3 (avoids modifying shared wl_types_linbsd.go).
-var (
-	wlScrollFingerActive    bool
-	wlPointerHasAxisSrc     bool
-	wlPointerLastLogicalX   float64
-	wlPointerLastLogicalY   float64
-	wlPointerHasLastLogical bool
-	wlCursorSurfaceScale    int32
-)
-
 // Linux input-event-codes.h mouse button constants.
 const (
 	wlBtnLeft    uint32 = 0x110
@@ -396,8 +386,8 @@ func wlReleasePointer() {
 	seat.serials.lastPointerButtonSeat = 0
 	seat.serials.lastPointerButtonWin = nil
 	wlResetPointerAxisFrame(seat)
-	wlScrollFingerActive = false
-	wlPointerHasLastLogical = false
+	seat.scrollFingerActive = false
+	seat.pointerHasLastLogical = false
 }
 
 func wlReleaseKeyboard() {
@@ -458,7 +448,7 @@ func wlDestroyCursorResources() {
 		seat.cursorTheme = 0
 		seat.cursorThemeSize = 0
 	}
-	wlCursorSurfaceScale = 0
+	seat.cursorSurfaceScale = 0
 }
 
 // --- Pointer event handling ---
@@ -470,7 +460,7 @@ func wlResetPointerAxisFrame(seat *wlSeatState) {
 	seat.pointerAxisStop = [2]bool{}
 	seat.pointerAxisSrc = 0
 	seat.pointerHasAxis = false
-	wlPointerHasAxisSrc = false
+	seat.pointerHasAxisSrc = false
 }
 
 // wlScrollFrameParams captures accumulated Wayland pointer axis events for one frame.
@@ -604,13 +594,13 @@ func wlFlushPointerAxisFrame(seat *wlSeatState) {
 		value120:  seat.pointerAxisVal120,
 		stop:      seat.pointerAxisStop,
 		source:    seat.pointerAxisSrc,
-		hasSource: wlPointerHasAxisSrc,
-		wasFinger: wlScrollFingerActive,
+		hasSource: seat.pointerHasAxisSrc,
+		wasFinger: seat.scrollFingerActive,
 	}
 	wlResetPointerAxisFrame(seat)
 
 	res := wlComputeScrollFrame(p)
-	wlScrollFingerActive = res.nextFinger
+	seat.scrollFingerActive = res.nextFinger
 
 	if !res.emit {
 		return
@@ -651,9 +641,9 @@ func wlHandlePointerEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		seat.pointerFocus = target.window
 		seat.pointerX = sx
 		seat.pointerY = sy
-		wlPointerLastLogicalX = sx
-		wlPointerLastLogicalY = sy
-		wlPointerHasLastLogical = true
+		seat.pointerLastLogicalX = sx
+		seat.pointerLastLogicalY = sy
+		seat.pointerHasLastLogical = true
 
 		if target.kind != wlSurfaceContent {
 			wlCSDHandlePointerEnter(target.window, target.kind, serial, sx, sy)
@@ -689,8 +679,8 @@ func wlHandlePointerEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		}
 
 		wlResetPointerAxisFrame(seat)
-		wlScrollFingerActive = false
-		wlPointerHasLastLogical = false
+		seat.scrollFingerActive = false
+		seat.pointerHasLastLogical = false
 
 		if target.window != nil {
 			if seat.serials.lastPointerButtonWin == target.window {
@@ -723,12 +713,12 @@ func wlHandlePointerEvent(proxy uintptr, opcode uint32, args []wlArg) {
 			return
 		}
 
-		dx := sx - wlPointerLastLogicalX
-		dy := sy - wlPointerLastLogicalY
-		wlPointerLastLogicalX = sx
-		wlPointerLastLogicalY = sy
-		hasPrev := wlPointerHasLastLogical
-		wlPointerHasLastLogical = true
+		dx := sx - seat.pointerLastLogicalX
+		dy := sy - seat.pointerLastLogicalY
+		seat.pointerLastLogicalX = sx
+		seat.pointerLastLogicalY = sy
+		hasPrev := seat.pointerHasLastLogical
+		seat.pointerHasLastLogical = true
 
 		seat.pointerX = sx
 		seat.pointerY = sy
@@ -813,7 +803,7 @@ func wlHandlePointerEvent(proxy uintptr, opcode uint32, args []wlArg) {
 			return
 		}
 		seat.pointerAxisSrc = args[0].Uint32()
-		wlPointerHasAxisSrc = true
+		seat.pointerHasAxisSrc = true
 
 	case wlPointerEventAxisStop:
 		if len(args) < 2 {
@@ -1046,21 +1036,11 @@ func wlCreateSHMBuffer(width, height int) (buffer, pool uintptr, data []byte, er
 	stride := width * 4
 	size := stride * height
 
-	dir := os.Getenv("XDG_RUNTIME_DIR")
-	if dir == "" {
-		dir = os.TempDir()
-	}
-	f, err := os.CreateTemp(dir, "ggwd-wl-shm-*")
+	fd, err := wlCreateSHMFD(size)
 	if err != nil {
-		return 0, 0, nil, fmt.Errorf("glfw: wayland: failed to create shm file: %w", PlatformError)
+		return 0, 0, nil, fmt.Errorf("glfw: wayland: failed to create shm fd: %w", PlatformError)
 	}
-	_ = os.Remove(f.Name())
-	defer f.Close()
-
-	fd := int(f.Fd())
-	if err := unix.Ftruncate(fd, int64(size)); err != nil {
-		return 0, 0, nil, fmt.Errorf("glfw: wayland: ftruncate shm failed: %w", PlatformError)
-	}
+	defer unix.Close(fd)
 
 	mapped, err := unix.Mmap(fd, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
@@ -1284,7 +1264,7 @@ func wlApplyThemeCursor(w *Window, shape StandardCursor) {
 		applyScale = 1
 	}
 	wlSurfaceSetBufferScaleReq(surf, applyScale)
-	wlCursorSurfaceScale = applyScale
+	seat.cursorSurfaceScale = applyScale
 	wlSurfaceAttachReq(surf, buf, 0, 0)
 	wlSurfaceDamageBufferReq(surf, 0, 0, int32(img.width), int32(img.height))
 	wlSurfaceCommitReq(surf)
@@ -1310,7 +1290,7 @@ func wlApplyCustomCursor(w *Window, c *Cursor) {
 		scale = 1
 	}
 	wlSurfaceSetBufferScaleReq(surf, scale)
-	wlCursorSurfaceScale = scale
+	seat.cursorSurfaceScale = scale
 	wlSurfaceAttachReq(surf, st.buffer, 0, 0)
 	wlSurfaceDamageBufferReq(surf, 0, 0, int32(st.width), int32(st.height))
 	wlSurfaceCommitReq(surf)
@@ -1419,7 +1399,23 @@ func wlHandleKeyboardEvent(proxy uintptr, opcode uint32, args []wlArg) {
 			return
 		}
 
-		keymap := xkbKeymapNewFromString(seat.xkbContext, uintptr(unsafe.Pointer(&data[0])), xkbKeymapFormatTextV1, xkbKeymapCompileNoFlags)
+		var keymap uintptr
+		if xkbKeymapNewFromBuffer != nil {
+			bufLen := len(data)
+			for bufLen > 0 && data[bufLen-1] == 0 {
+				bufLen--
+			}
+			if bufLen > 0 {
+				keymap = xkbKeymapNewFromBuffer(seat.xkbContext, uintptr(unsafe.Pointer(&data[0])), uintptr(bufLen), xkbKeymapFormatTextV1, xkbKeymapCompileNoFlags)
+			}
+		} else if data[len(data)-1] == 0 {
+			keymap = xkbKeymapNewFromString(seat.xkbContext, uintptr(unsafe.Pointer(&data[0])), xkbKeymapFormatTextV1, xkbKeymapCompileNoFlags)
+		} else {
+			nulCopy := make([]byte, len(data)+1)
+			copy(nulCopy, data)
+			keymap = xkbKeymapNewFromString(seat.xkbContext, uintptr(unsafe.Pointer(&nulCopy[0])), xkbKeymapFormatTextV1, xkbKeymapCompileNoFlags)
+			runtime.KeepAlive(nulCopy)
+		}
 		if keymap == 0 {
 			return
 		}
@@ -1800,8 +1796,8 @@ func wlClearWindowInputRefs(w *Window) {
 		seat.pointerEnterSer = 0
 		w.platform.wl.hovered = false
 		wlResetPointerAxisFrame(seat)
-		wlScrollFingerActive = false
-		wlPointerHasLastLogical = false
+		seat.scrollFingerActive = false
+		seat.pointerHasLastLogical = false
 	}
 
 	if seat.serials.lastPointerButtonWin == w {

@@ -10,10 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
-
-	"github.com/ebitengine/purego"
 )
 
 func init() {
@@ -30,62 +27,6 @@ func init() {
 			w.wlTitlebarDoubleClick()
 		}
 	}
-}
-
-// Thread-safe frame callback dispatch table so wlArmFrameCallback can be called
-// from the render thread inside swapBuffersEGL without racing against
-// _glfw.platformWindow.wl.dispatchers on the main thread.
-var (
-	wlFrameCBOnce    sync.Once
-	wlFrameCBTramp   uintptr
-	wlFrameCBMu      sync.Mutex
-	wlFrameCallbacks = map[uintptr]*Window{}
-
-	// Auxiliary per-window state kept outside frozen wlWindowState.
-	wlHasPendingToplevel = map[*Window]bool{}
-)
-
-func wlInitFrameCallbackTrampoline() uintptr {
-	wlFrameCBOnce.Do(func() {
-		wlFrameCBTramp = purego.NewCallback(wlFrameCallbackDispatcher)
-	})
-	return wlFrameCBTramp
-}
-
-func wlFrameCallbackDispatcher(impl, target, opcode, msg, args uintptr) (ret uintptr) {
-	defer func() {
-		if r := recover(); r != nil {
-			if _glfw.platformWindow.wl.dispatchErr == nil {
-				_glfw.platformWindow.wl.dispatchErr = fmt.Errorf("glfw: wayland: panic in frame callback dispatcher: %v", r)
-			}
-			ret = 0
-		}
-	}()
-
-	if uint32(opcode) != wlCallbackEventDone {
-		return 0
-	}
-
-	wlFrameCBMu.Lock()
-	w, ok := wlFrameCallbacks[target]
-	if ok {
-		delete(wlFrameCallbacks, target)
-		if w != nil && w.platform.wl.frameCallback == target {
-			w.platform.wl.frameCallback = 0
-			w.platform.wl.framePending.Store(false)
-			w.platform.wl.framePendingSince.Store(0)
-		}
-	}
-	wlFrameCBMu.Unlock()
-
-	if ok {
-		wlProxyDestroy(target)
-	}
-
-	if w != nil {
-		_ = wlPostEmptyEvent()
-	}
-	return 0
 }
 
 // --- Pure Coordinate, Scale, and Size-Limit Calculations (Option B) ---
@@ -251,19 +192,43 @@ func (w *Window) wlFallbackOutputScale() float64 {
 	return float64(maxScale)
 }
 
-func (w *Window) wlApplyBufferScaleAndViewport(bufScale int32, useVP bool) {
+func (w *Window) wlUpdateSurfaceGeometryAndEGL(fbW, fbH int, bufScale int32, useVP, resizeEGL bool) {
+	w.platform.wl.swapMu.Lock()
+	defer w.platform.wl.swapMu.Unlock()
+
+	if resizeEGL && w.platform.wl.eglWindow != 0 && wlEGLWindowResize != nil {
+		wlEGLWindowResize(w.platform.wl.eglWindow, int32(fbW), int32(fbH), 0, 0)
+	}
+
 	if w.platform.wl.surface == 0 {
 		return
 	}
 	if useVP && w.platform.wl.viewport != 0 {
+		w.platform.wl.pendingBufferScale = 0
+		w.platform.wl.hasPendingBufferScale = false
 		wlSurfaceSetBufferScaleReq(w.platform.wl.surface, 1)
 		wpViewportSetDestinationReq(w.platform.wl.viewport, int32(max(1, w.platform.wl.logicalWidth)), int32(max(1, w.platform.wl.logicalHeight)))
-	} else {
-		if bufScale < 1 {
-			bufScale = 1
-		}
-		wlSurfaceSetBufferScaleReq(w.platform.wl.surface, bufScale)
+		return
 	}
+	if bufScale < 1 {
+		bufScale = 1
+	}
+	// Without wp_viewporter on a mapped EGL surface, defer set_buffer_scale
+	// until swapBuffersEGL confirms the outgoing buffer dimensions are exact
+	// multiples of bufScale, preventing wl_surface::invalid_size on an in-flight
+	// odd-sized frame.
+	if w.platform.wl.mapped.Load() && w.platform.wl.eglWindow != 0 {
+		w.platform.wl.pendingBufferScale = bufScale
+		w.platform.wl.hasPendingBufferScale = true
+		return
+	}
+	w.platform.wl.pendingBufferScale = 0
+	w.platform.wl.hasPendingBufferScale = false
+	wlSurfaceSetBufferScaleReq(w.platform.wl.surface, bufScale)
+}
+
+func (w *Window) wlApplyBufferScaleAndViewport(bufScale int32, useVP bool) {
+	w.wlUpdateSurfaceGeometryAndEGL(w.platform.wl.fbWidth, w.platform.wl.fbHeight, bufScale, useVP, false)
 }
 
 func (w *Window) wlUpdateOpaqueRegion() {
@@ -335,11 +300,7 @@ func (w *Window) wlUpdateScale(rawScale float64) {
 	w.platform.wl.fbWidth = newFBW
 	w.platform.wl.fbHeight = newFBH
 
-	w.wlApplyBufferScaleAndViewport(bufScale, useVP)
-
-	if w.platform.wl.eglWindow != 0 && wlEGLWindowResize != nil {
-		wlEGLWindowResize(w.platform.wl.eglWindow, int32(newFBW), int32(newFBH), 0, 0)
-	}
+	w.wlUpdateSurfaceGeometryAndEGL(newFBW, newFBH, bufScale, useVP, true)
 
 	w.wlUpdateOpaqueRegion()
 	if w.platform.wl.mapped.Load() {
@@ -392,37 +353,29 @@ func wlCanPresent(w *Window) bool {
 	return time.Since(time.Unix(0, since)) >= wlFrameCallbackTimeout
 }
 
-// wlArmFrameCallback registers a wl_surface.frame callback immediately before
-// eglSwapBuffers so Mesa atomically commits the frame callback request together
-// with the swapped buffer. Safe to call from the render thread (caller holds
-// w.platform.wl.swapMu).
+// wlArmFrameCallback registers a wl_surface.frame callback on the main thread
+// immediately before host.Flush(true) so both EGL and Vulkan buffer commits
+// atomically attach the callback to the presented frame.
+//
+// wlArmFrameCallback must be called from the main thread.
 func (w *Window) wlArmFrameCallback() {
-	if w == nil || !w.platform.wl.mapped.Load() || w.platform.wl.surface == 0 {
+	if w == nil || !w.platform.wl.mapped.Load() || !w.platform.wl.configured.Load() || w.platform.wl.surface == 0 {
 		return
 	}
-	tramp := wlInitFrameCallbackTrampoline()
-
-	wlFrameCBMu.Lock()
-	defer wlFrameCBMu.Unlock()
-
-	// If a frame callback is already pending (e.g. a safety-timeout present),
-	// keep the existing proxy alive so the render thread never calls
-	// wl_proxy_destroy concurrently with main-thread dispatch.
+	// Replace any stale callback left over from a 50ms safety-timeout present.
+	// Both arm and dispatch run exclusively on the main thread, so destroying
+	// the old proxy here is race-free.
 	if w.platform.wl.frameCallback != 0 {
-		w.platform.wl.framePendingSince.Store(time.Now().UnixNano())
-		w.platform.wl.framePending.Store(true)
-		return
+		wlDestroyProxy(w.platform.wl.frameCallback)
+		w.platform.wl.frameCallback = 0
 	}
 
 	cb := wlSurfaceFrameReq(w.platform.wl.surface)
 	if cb == 0 {
 		return
 	}
-
-	wlFrameCallbacks[cb] = w
-	if rc := wlProxyAddDispatcher(cb, tramp, 0, 0); rc < 0 {
-		delete(wlFrameCallbacks, cb)
-		wlProxyDestroy(cb)
+	if err := wlAddDispatcher(cb, w.wlHandleFrameCallback); err != nil {
+		wlDestroyProxy(cb)
 		return
 	}
 
@@ -431,27 +384,29 @@ func (w *Window) wlArmFrameCallback() {
 	w.platform.wl.framePending.Store(true)
 }
 
+func (w *Window) wlHandleFrameCallback(proxy uintptr, opcode uint32, args []wlArg) {
+	if opcode != wlCallbackEventDone {
+		return
+	}
+	if w.platform.wl.frameCallback == proxy {
+		w.platform.wl.frameCallback = 0
+		w.platform.wl.framePending.Store(false)
+		w.platform.wl.framePendingSince.Store(0)
+	}
+	wlDestroyProxy(proxy)
+	_ = wlPostEmptyEvent()
+}
+
 func (w *Window) wlCancelFrameCallback() {
 	if w == nil {
 		return
 	}
-	wlFrameCBMu.Lock()
-	cb := w.platform.wl.frameCallback
-	owned := false
-	if cb != 0 {
-		if _, ok := wlFrameCallbacks[cb]; ok {
-			delete(wlFrameCallbacks, cb)
-			owned = true
-		}
+	if cb := w.platform.wl.frameCallback; cb != 0 {
 		w.platform.wl.frameCallback = 0
+		wlDestroyProxy(cb)
 	}
 	w.platform.wl.framePending.Store(false)
 	w.platform.wl.framePendingSince.Store(0)
-	wlFrameCBMu.Unlock()
-
-	if owned {
-		wlProxyDestroy(cb)
-	}
 }
 
 // --- Wayland Event Handlers ---
@@ -524,13 +479,10 @@ func (w *Window) wlHandleDecorationEvent(proxy uintptr, opcode uint32, args []wl
 	if opcode != zxdgToplevelDecorationEventConfigure || len(args) < 1 {
 		return
 	}
-	mode := args[0].Uint32()
-	w.platform.wl.decorationMode = mode
-	w.platform.wl.serverDecorated = (mode == zxdgToplevelDecorationModeServerSide)
-	if w.platform.wl.mapped.Load() {
-		wlUpdateWindowCSD(w)
-		w.wlApplySizeLimits()
-	}
+	// Per xdg-decoration-unstable-v1, configure is double-buffered and takes
+	// effect on the matching xdg_surface.configure event.
+	w.platform.wl.pendingDecorationMode = args[0].Uint32()
+	w.platform.wl.hasPendingDecoration = true
 }
 
 func (w *Window) wlHandleXdgToplevelEvent(proxy uintptr, opcode uint32, args []wlArg) {
@@ -542,13 +494,13 @@ func (w *Window) wlHandleXdgToplevelEvent(proxy uintptr, opcode uint32, args []w
 		w.platform.wl.pendingWidth = int(args[0].Int32())
 		w.platform.wl.pendingHeight = int(args[1].Int32())
 		var mask uint32
-		for _, st := range args[2].ArrayUint32() {
+		args[2].ForEachUint32(func(st uint32) {
 			if st < 32 {
 				mask |= 1 << st
 			}
-		}
+		})
 		w.platform.wl.pendingStates = mask
-		wlHasPendingToplevel[w] = true
+		w.platform.wl.hasPendingToplevel = true
 
 	case xdgToplevelEventClose:
 		w.inputWindowCloseRequest()
@@ -558,11 +510,11 @@ func (w *Window) wlHandleXdgToplevelEvent(proxy uintptr, opcode uint32, args []w
 			return
 		}
 		caps := wlWMCapKnownBit
-		for _, c := range args[0].ArrayUint32() {
+		args[0].ForEachUint32(func(c uint32) {
 			if c < 31 {
 				caps |= 1 << c
 			}
-		}
+		})
 		w.platform.wl.wmCapabilities = caps
 		if w.platform.wl.csd.enabled {
 			wlRenderCSDTitlebar(w)
@@ -586,13 +538,21 @@ func (w *Window) wlHandleXdgSurfaceEvent(proxy uintptr, opcode uint32, args []wl
 	w.platform.wl.hasConfigureSerial = true
 	w.platform.wl.configured.Store(true)
 
-	hasToplevel := wlHasPendingToplevel[w]
-	wlHasPendingToplevel[w] = false
+	hasToplevel := w.platform.wl.hasPendingToplevel
+	w.platform.wl.hasPendingToplevel = false
 
 	oldMaximized := w.platform.wl.maximized
 	oldFullscreen := w.platform.wl.fullscreen
 	oldActivated := w.platform.wl.activated
 	oldSuspended := w.platform.wl.suspended.Load()
+	oldServerDecorated := w.platform.wl.serverDecorated
+
+	if w.platform.wl.hasPendingDecoration {
+		w.platform.wl.decorationMode = w.platform.wl.pendingDecorationMode
+		w.platform.wl.serverDecorated = (w.platform.wl.decorationMode == zxdgToplevelDecorationModeServerSide)
+		w.platform.wl.hasPendingDecoration = false
+	}
+	decorationChanged := oldServerDecorated != w.platform.wl.serverDecorated
 
 	newMaximized := oldMaximized
 	newFullscreen := oldFullscreen
@@ -654,17 +614,16 @@ func (w *Window) wlHandleXdgSurfaceEvent(proxy uintptr, opcode uint32, args []wl
 	w.platform.wl.bufferScale = bufScale
 	w.platform.wl.contentScale = wlEffectiveContentScale(rawScale, hasVP)
 
-	w.wlApplyBufferScaleAndViewport(bufScale, useVP)
-
-	if w.platform.wl.eglWindow != 0 && wlEGLWindowResize != nil && (newFBW != oldFBW || newFBH != oldFBH) {
-		wlEGLWindowResize(w.platform.wl.eglWindow, int32(newFBW), int32(newFBH), 0, 0)
-	}
+	w.wlUpdateSurfaceGeometryAndEGL(newFBW, newFBH, bufScale, useVP, newFBW != oldFBW || newFBH != oldFBH)
 
 	w.wlUpdateOpaqueRegion()
 
 	if w.platform.wl.mapped.Load() {
-		if oldFullscreen != newFullscreen || oldMaximized != newMaximized || newLogicalW != oldLogicalW || newLogicalH != oldLogicalH {
+		if decorationChanged || oldFullscreen != newFullscreen || oldMaximized != newMaximized || newLogicalW != oldLogicalW || newLogicalH != oldLogicalH {
 			wlUpdateWindowCSD(w)
+			if decorationChanged {
+				w.wlApplySizeLimits()
+			}
 		} else if oldActivated != newActivated && w.platform.wl.csd.enabled {
 			wlRenderCSDTitlebar(w)
 		}
@@ -810,16 +769,13 @@ func (w *Window) wlMapWindow() {
 		return
 	}
 
-	w.platform.wl.swapMu.Lock()
 	if w.platform.wl.mapped.Load() {
 		w.platform.wl.visible = true
-		w.platform.wl.swapMu.Unlock()
 		return
 	}
 
 	xdgSurf := xdgWmBaseGetXdgSurfaceReq(wl.xdgWmBase, w.platform.wl.surface)
 	if xdgSurf == 0 {
-		w.platform.wl.swapMu.Unlock()
 		return
 	}
 	w.platform.wl.xdgSurface = xdgSurf
@@ -829,7 +785,6 @@ func (w *Window) wlMapWindow() {
 	if toplevel == 0 {
 		xdgSurfaceDestroyReq(xdgSurf)
 		w.platform.wl.xdgSurface = 0
-		w.platform.wl.swapMu.Unlock()
 		return
 	}
 	w.platform.wl.xdgToplevel = toplevel
@@ -894,15 +849,16 @@ func (w *Window) wlMapWindow() {
 		}
 	}
 
+	w.platform.wl.swapMu.Lock()
 	w.platform.wl.visible = true
 	w.platform.wl.mapped.Store(true)
+	w.platform.wl.swapMu.Unlock()
 
 	// Enable/update CSD and set final xdg_surface window geometry.
 	wlUpdateWindowCSD(w)
 	w.wlApplySizeLimits()
 	w.wlApplyWindowGeometry()
 	wlDisplayFlush(wl.display)
-	w.platform.wl.swapMu.Unlock()
 
 	// Guarantee an on-demand redraw now that the window is configured and mapped.
 	w.inputWindowDamage()
@@ -952,9 +908,12 @@ func (w *Window) wlHideWindow() {
 	}
 
 	w.platform.wl.hasConfigureSerial = false
+	w.platform.wl.hasPendingDecoration = false
+	w.platform.wl.hasPendingBufferScale = false
+	w.platform.wl.pendingBufferScale = 0
 	w.platform.wl.activated = false
 	w.platform.wl.resizing = false
-	delete(wlHasPendingToplevel, w)
+	w.platform.wl.hasPendingToplevel = false
 
 	if _glfw.platformWindow.wl.display != 0 {
 		wlDisplayFlush(_glfw.platformWindow.wl.display)
@@ -1034,7 +993,7 @@ func (w *Window) wlDestroyWindow() error {
 	}
 
 	w.platform.wl.outputs = nil
-	delete(wlHasPendingToplevel, w)
+	w.platform.wl.hasPendingToplevel = false
 
 	if _glfw.platformWindow.wl.display != 0 {
 		wlDisplayFlush(_glfw.platformWindow.wl.display)
@@ -1083,11 +1042,7 @@ func (w *Window) wlSetWindowSize(width, height int) error {
 	w.platform.wl.bufferScale = bufScale
 	w.platform.wl.contentScale = wlEffectiveContentScale(rawScale, hasVP)
 
-	w.wlApplyBufferScaleAndViewport(bufScale, useVP)
-
-	if w.platform.wl.eglWindow != 0 && wlEGLWindowResize != nil {
-		wlEGLWindowResize(w.platform.wl.eglWindow, int32(fbW), int32(fbH), 0, 0)
-	}
+	w.wlUpdateSurfaceGeometryAndEGL(fbW, fbH, bufScale, useVP, true)
 
 	w.wlUpdateOpaqueRegion()
 	if w.platform.wl.mapped.Load() {

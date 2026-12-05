@@ -326,8 +326,9 @@ func wlPumpEvents(timeoutMs int) error {
 		wlDrainEmptyEvents()
 	}
 
-	// 9. Run synthetic key repeat and check callback errors.
+	// 9. Run synthetic key repeat, async DnD drop completions, and check callback errors.
 	wlDispatchKeyRepeat()
+	wlDispatchCompletedDrops()
 	if err := wlTakeDispatchErr(); err != nil {
 		return err
 	}

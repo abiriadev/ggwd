@@ -202,6 +202,12 @@ func (u *glfwBackend) canPresent() bool {
 	return true
 }
 
+func (u *glfwBackend) armFrameCallback() {
+	if afc, ok := any(u.window).(interface{ ArmFrameCallback() }); ok {
+		afc.ArmFrameCallback()
+	}
+}
+
 func (u *glfwBackend) isMapped() bool {
 	if im, ok := any(u.window).(interface{ IsMapped() bool }); ok {
 		return im.IsMapped()

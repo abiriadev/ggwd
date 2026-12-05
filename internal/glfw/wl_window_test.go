@@ -356,21 +356,47 @@ func TestWLWindowFocusedSeparateFromActivated(t *testing.T) {
 }
 
 func TestWLCSDRetiredBufferTracking(t *testing.T) {
-	ex := &wlCSDExtraState{}
+	csd := &wlCSDState{}
 	idleBuf := &wlCSDSHMBuffer{busy: false}
-	ex.retireBuffer(idleBuf)
-	if len(ex.retired) != 0 {
-		t.Fatalf("idle retired buffer should be destroyed immediately, retired len = %d", len(ex.retired))
+	csd.retireBuffer(idleBuf)
+	if len(csd.retired) != 0 {
+		t.Fatalf("idle retired buffer should be destroyed immediately, retired len = %d", len(csd.retired))
 	}
 
 	busyBuf := &wlCSDSHMBuffer{busy: true}
-	ex.retireBuffer(busyBuf)
-	if len(ex.retired) != 1 || ex.retired[0] != busyBuf || busyBuf.owner != ex {
-		t.Fatalf("busy retired buffer not tracked properly: retired=%v owner=%p", ex.retired, busyBuf.owner)
+	csd.retireBuffer(busyBuf)
+	if len(csd.retired) != 1 || csd.retired[0] != busyBuf || busyBuf.owner != csd {
+		t.Fatalf("busy retired buffer not tracked properly: retired=%v owner=%p", csd.retired, busyBuf.owner)
 	}
 
-	ex.removeRetired(busyBuf)
-	if len(ex.retired) != 0 || busyBuf.owner != nil {
-		t.Fatalf("removeRetired did not clean up: retired=%v owner=%p", ex.retired, busyBuf.owner)
+	csd.removeRetired(busyBuf)
+	if len(csd.retired) != 0 || busyBuf.owner != nil {
+		t.Fatalf("removeRetired did not clean up: retired=%v owner=%p", csd.retired, busyBuf.owner)
+	}
+}
+
+func TestWLDecorationConfigureDeferredToXdgSurface(t *testing.T) {
+	w := &Window{decorated: true}
+	w.platform.wl.serverDecorated = true
+
+	// zxdg_toplevel_decoration_v1.configure must only stage the pending mode,
+	// not mutate serverDecorated before xdg_surface.configure arrives.
+	w.wlHandleDecorationEvent(0, zxdgToplevelDecorationEventConfigure, []wlArg{wlArgUint(zxdgToplevelDecorationModeClientSide)})
+	if !w.platform.wl.hasPendingDecoration {
+		t.Fatalf("expected hasPendingDecoration=true")
+	}
+	if !w.platform.wl.serverDecorated {
+		t.Fatalf("serverDecorated mutated prematurely before xdg_surface.configure")
+	}
+
+	// Now deliver xdg_surface.configure (with proxy=0 so ack_configure is a no-op).
+	w.platform.wl.logicalWidth = 800
+	w.platform.wl.logicalHeight = 600
+	w.wlHandleXdgSurfaceEvent(0, xdgSurfaceEventConfigure, []wlArg{wlArgUint(42)})
+	if w.platform.wl.hasPendingDecoration {
+		t.Fatalf("expected hasPendingDecoration=false after xdg_surface.configure")
+	}
+	if w.platform.wl.serverDecorated {
+		t.Fatalf("expected serverDecorated=false after xdg_surface.configure")
 	}
 }

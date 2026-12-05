@@ -51,6 +51,16 @@ func (w *Window) CanPresent() bool {
 	return wlCanPresent(w)
 }
 
+// ArmFrameCallback registers a wl_surface.frame callback on the main thread
+// before presenting a frame so both EGL and Vulkan commits attach the callback
+// atomically to the presented frame. Must be called from the main thread.
+func (w *Window) ArmFrameCallback() {
+	if w == nil || activePlatform != PlatformWayland {
+		return
+	}
+	w.wlArmFrameCallback()
+}
+
 // IsSuspended reports whether the compositor has marked this window as
 // suspended (xdg_toplevel v6). Always false on X11.
 func (w *Window) IsSuspended() bool {

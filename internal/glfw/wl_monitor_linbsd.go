@@ -10,42 +10,6 @@ import (
 	"strings"
 )
 
-type wlRawOutputMode struct {
-	width   int
-	height  int
-	refresh int
-}
-
-type wlMonitorExtra struct {
-	makeName       string
-	modelName      string
-	rawModes       []wlRawOutputMode
-	currentRawW    int
-	currentRawH    int
-	currentRefresh int
-	hasCurrentRaw  bool
-	modes          []*VidMode
-	registered     bool
-	hasXdgPos      bool
-}
-
-var (
-	wlMonitorsByXdgOutput = map[uintptr]*Monitor{}
-	wlMonitorExtras       = map[*Monitor]*wlMonitorExtra{}
-)
-
-func wlEnsureMonitorExtra(m *Monitor) *wlMonitorExtra {
-	if wlMonitorExtras == nil {
-		wlMonitorExtras = map[*Monitor]*wlMonitorExtra{}
-	}
-	extra := wlMonitorExtras[m]
-	if extra == nil {
-		extra = &wlMonitorExtra{}
-		wlMonitorExtras[m] = extra
-	}
-	return extra
-}
-
 // wlOutputIsRotated reports whether a wl_output_transform value swaps width
 // and height (90, 270, flipped_90, flipped_270).
 func wlOutputIsRotated(transform int32) bool {
@@ -161,12 +125,10 @@ func wlAddOutput(name, version uint32) {
 	}
 	wl.monitorsByOutput[output] = m
 	wl.monitorsByName[name] = m
-	wlEnsureMonitorExtra(m)
 
 	if err := wlAddDispatcher(output, wlHandleOutputEvent); err != nil {
 		delete(wl.monitorsByOutput, output)
 		delete(wl.monitorsByName, name)
-		delete(wlMonitorExtras, m)
 		wlOutputReleaseReq(output)
 		if wl.dispatchErr == nil {
 			wl.dispatchErr = err
@@ -189,12 +151,12 @@ func wlAttachXdgOutput(m *Monitor) {
 		return
 	}
 	m.platform.wl.xdgOutput = xdgOut
-	if wlMonitorsByXdgOutput == nil {
-		wlMonitorsByXdgOutput = map[uintptr]*Monitor{}
+	if wl.monitorsByXdgOutput == nil {
+		wl.monitorsByXdgOutput = map[uintptr]*Monitor{}
 	}
-	wlMonitorsByXdgOutput[xdgOut] = m
+	wl.monitorsByXdgOutput[xdgOut] = m
 	if err := wlAddDispatcher(xdgOut, wlHandleXdgOutputEvent); err != nil {
-		delete(wlMonitorsByXdgOutput, xdgOut)
+		delete(wl.monitorsByXdgOutput, xdgOut)
 		m.platform.wl.xdgOutput = 0
 		zxdgOutputDestroyReq(xdgOut)
 		if wl.dispatchErr == nil {
@@ -222,13 +184,13 @@ func wlRemoveOutputByName(name uint32) {
 		return
 	}
 
-	extra := wlMonitorExtras[m]
+	registered := m.platform.wl.registered
 	delete(wl.monitorsByName, name)
 	if m.platform.wl.output != 0 {
 		delete(wl.monitorsByOutput, m.platform.wl.output)
 	}
 	if m.platform.wl.xdgOutput != 0 {
-		delete(wlMonitorsByXdgOutput, m.platform.wl.xdgOutput)
+		delete(wl.monitorsByXdgOutput, m.platform.wl.xdgOutput)
 		zxdgOutputDestroyReq(m.platform.wl.xdgOutput)
 		m.platform.wl.xdgOutput = 0
 	}
@@ -236,11 +198,10 @@ func wlRemoveOutputByName(name uint32) {
 		wlOutputReleaseReq(m.platform.wl.output)
 		m.platform.wl.output = 0
 	}
-	delete(wlMonitorExtras, m)
 
 	wlOnOutputRemoved(m)
 
-	if extra != nil && extra.registered {
+	if registered {
 		if err := inputMonitor(m, Disconnected, 0); err != nil && wl.dispatchErr == nil {
 			wl.dispatchErr = err
 		}
@@ -265,7 +226,7 @@ func wlDestroyAllOutputs() {
 	}
 	for m := range seen {
 		if m.platform.wl.xdgOutput != 0 {
-			delete(wlMonitorsByXdgOutput, m.platform.wl.xdgOutput)
+			delete(wl.monitorsByXdgOutput, m.platform.wl.xdgOutput)
 			zxdgOutputDestroyReq(m.platform.wl.xdgOutput)
 			m.platform.wl.xdgOutput = 0
 		}
@@ -276,37 +237,35 @@ func wlDestroyAllOutputs() {
 	}
 	clear(wl.monitorsByOutput)
 	clear(wl.monitorsByName)
-	clear(wlMonitorsByXdgOutput)
-	clear(wlMonitorExtras)
+	clear(wl.monitorsByXdgOutput)
 }
 
 func wlFinalizeMonitor(m *Monitor) {
 	if m == nil {
 		return
 	}
-	extra := wlEnsureMonitorExtra(m)
 	st := &m.platform.wl
 
-	m.name = wlFormatMonitorName(st.outputName, extra.makeName, extra.modelName)
+	m.name = wlFormatMonitorName(st.outputName, st.makeName, st.modelName)
 
-	if extra.hasCurrentRaw {
-		effW, effH := wlApplyOutputTransform(extra.currentRawW, extra.currentRawH, st.transform)
+	if st.hasCurrentRaw {
+		effW, effH := wlApplyOutputTransform(st.currentRawW, st.currentRawH, st.transform)
 		st.width = effW
 		st.height = effH
-		st.refresh = extra.currentRefresh
+		st.refresh = st.currentRefresh
 		st.currentMode = VidMode{
 			Width:       effW,
 			Height:      effH,
 			RedBits:     8,
 			GreenBits:   8,
 			BlueBits:    8,
-			RefreshRate: extra.currentRefresh,
+			RefreshRate: st.currentRefresh,
 		}
 	}
 
-	if len(extra.rawModes) > 0 {
-		dedup := make([]*VidMode, 0, len(extra.rawModes))
-		for _, rm := range extra.rawModes {
+	if len(st.rawModes) > 0 {
+		dedup := make([]*VidMode, 0, len(st.rawModes))
+		for _, rm := range st.rawModes {
 			effW, effH := wlApplyOutputTransform(rm.width, rm.height, st.transform)
 			vm := &VidMode{
 				Width:       effW,
@@ -327,15 +286,15 @@ func wlFinalizeMonitor(m *Monitor) {
 				dedup = append(dedup, vm)
 			}
 		}
-		extra.modes = dedup
+		st.modes = dedup
 		// Invalidate cached sorted modes in core Monitor so GetVideoModes refreshes.
 		m.modes = nil
 	}
 
 	st.done = true
 
-	if !extra.registered {
-		extra.registered = true
+	if !st.registered {
+		st.registered = true
 		if err := inputMonitor(m, Connected, _GLFW_INSERT_LAST); err != nil && _glfw.platformWindow.wl.dispatchErr == nil {
 			_glfw.platformWindow.wl.dispatchErr = err
 		}
@@ -356,8 +315,7 @@ func wlFinalizePendingOutputs() {
 		if m == nil {
 			continue
 		}
-		extra := wlMonitorExtras[m]
-		if extra != nil && !extra.registered && extra.hasCurrentRaw {
+		if !m.platform.wl.registered && m.platform.wl.hasCurrentRaw {
 			wlFinalizeMonitor(m)
 		}
 	}
@@ -368,7 +326,6 @@ func wlHandleOutputEvent(proxy uintptr, opcode uint32, args []wlArg) {
 	if m == nil {
 		return
 	}
-	extra := wlEnsureMonitorExtra(m)
 	st := &m.platform.wl
 
 	switch opcode {
@@ -376,14 +333,14 @@ func wlHandleOutputEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		if len(args) < 8 {
 			return
 		}
-		if !extra.hasXdgPos {
+		if !st.hasXdgPos {
 			st.x = int(args[0].Int32())
 			st.y = int(args[1].Int32())
 		}
 		st.physWidthMM = int(args[2].Int32())
 		st.physHeightMM = int(args[3].Int32())
-		extra.makeName = args[5].String()
-		extra.modelName = args[6].String()
+		st.makeName = args[5].String()
+		st.modelName = args[6].String()
 		st.transform = args[7].Int32()
 
 	case wlOutputEventMode:
@@ -395,16 +352,16 @@ func wlHandleOutputEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		h := int(args[2].Int32())
 		refreshHz := wlRefreshMHzToHz(args[3].Int32())
 
-		extra.rawModes = append(extra.rawModes, wlRawOutputMode{
+		st.rawModes = append(st.rawModes, wlRawOutputMode{
 			width:   w,
 			height:  h,
 			refresh: refreshHz,
 		})
-		if flags&wlOutputModeCurrent != 0 || !extra.hasCurrentRaw {
-			extra.currentRawW = w
-			extra.currentRawH = h
-			extra.currentRefresh = refreshHz
-			extra.hasCurrentRaw = true
+		if flags&wlOutputModeCurrent != 0 || !st.hasCurrentRaw {
+			st.currentRawW = w
+			st.currentRawH = h
+			st.currentRefresh = refreshHz
+			st.hasCurrentRaw = true
 
 			effW, effH := wlApplyOutputTransform(w, h, st.transform)
 			st.width = effW
@@ -450,11 +407,10 @@ func wlHandleOutputEvent(proxy uintptr, opcode uint32, args []wlArg) {
 }
 
 func wlHandleXdgOutputEvent(proxy uintptr, opcode uint32, args []wlArg) {
-	m := wlMonitorsByXdgOutput[proxy]
+	m := _glfw.platformWindow.wl.monitorsByXdgOutput[proxy]
 	if m == nil {
 		return
 	}
-	extra := wlEnsureMonitorExtra(m)
 	st := &m.platform.wl
 
 	switch opcode {
@@ -464,7 +420,7 @@ func wlHandleXdgOutputEvent(proxy uintptr, opcode uint32, args []wlArg) {
 		}
 		st.x = int(args[0].Int32())
 		st.y = int(args[1].Int32())
-		extra.hasXdgPos = true
+		st.hasXdgPos = true
 
 	case zxdgOutputEventLogicalSize:
 		if len(args) < 2 {
@@ -478,12 +434,12 @@ func wlHandleXdgOutputEvent(proxy uintptr, opcode uint32, args []wlArg) {
 
 	case zxdgOutputEventDone:
 		// Deprecated in v3 (folded into wl_output.done), still emitted in v1/v2.
-		m.name = wlFormatMonitorName(st.outputName, extra.makeName, extra.modelName)
-		if extra.registered {
+		m.name = wlFormatMonitorName(st.outputName, st.makeName, st.modelName)
+		if st.registered {
 			if _glfw.initialized {
 				inputMonitorConfiguration()
 			}
-		} else if st.version < 2 && extra.hasCurrentRaw {
+		} else if st.version < 2 && st.hasCurrentRaw {
 			wlFinalizeMonitor(m)
 		}
 
@@ -506,12 +462,7 @@ func wlHandleXdgOutputEvent(proxy uintptr, opcode uint32, args []wlArg) {
 }
 
 func (m *Monitor) wlGetMonitorID() string {
-	var makeName, modelName string
-	if extra := wlMonitorExtras[m]; extra != nil {
-		makeName = extra.makeName
-		modelName = extra.modelName
-	}
-	return wlFormatMonitorID(m.platform.wl.outputName, makeName, modelName, m.name)
+	return wlFormatMonitorID(m.platform.wl.outputName, m.platform.wl.makeName, m.platform.wl.modelName, m.name)
 }
 
 func (m *Monitor) wlMonitorScaleFloat64() float64 {
@@ -559,8 +510,8 @@ func (m *Monitor) wlGetMonitorWorkarea() (xpos, ypos, width, height int) {
 }
 
 func (m *Monitor) wlAppendVideoModes(modes []*VidMode) ([]*VidMode, error) {
-	if extra := wlMonitorExtras[m]; extra != nil && len(extra.modes) > 0 {
-		for _, vm := range extra.modes {
+	if len(m.platform.wl.modes) > 0 {
+		for _, vm := range m.platform.wl.modes {
 			cp := *vm
 			dup := false
 			for _, existing := range modes {

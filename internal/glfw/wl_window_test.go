@@ -400,3 +400,47 @@ func TestWLDecorationConfigureDeferredToXdgSurface(t *testing.T) {
 		t.Fatalf("expected serverDecorated=false after xdg_surface.configure")
 	}
 }
+
+// With wp_viewporter the buffer scale stays 1 whatever the output's scale is,
+// so the size a window is set to in buffer pixels must be read against its
+// content scale: 280 logical pixels at 2x are 560, not 560 logical pixels.
+func TestWLSetWindowSizeWithViewportKeepsScale(t *testing.T) {
+	// The window as wlCreateWindow leaves it on a 2x output, before the
+	// compositor has sent a fractional scale.
+	w := &Window{}
+	w.platform.wl.logicalWidth = 224
+	w.platform.wl.logicalHeight = 240
+	w.platform.wl.fbWidth = 448
+	w.platform.wl.fbHeight = 480
+	w.platform.wl.bufferScale = 1
+	w.platform.wl.contentScale = 2.0
+	// Simulate viewport present (surface==0 so no Wayland C calls are made).
+	w.platform.wl.viewport = 1
+
+	if got := w.wlRawScale(); got != 2.0 {
+		t.Fatalf("wlRawScale() = %v, want the content scale 2", got)
+	}
+
+	if err := w.wlSetWindowSize(560, 600); err != nil {
+		t.Fatal(err)
+	}
+	if lw, lh := w.platform.wl.logicalWidth, w.platform.wl.logicalHeight; lw != 280 || lh != 300 {
+		t.Errorf("logical size = %dx%d, want 280x300", lw, lh)
+	}
+	if fw, fh, _ := w.wlGetWindowSize(); fw != 560 || fh != 600 {
+		t.Errorf("window size = %dx%d, want 560x600", fw, fh)
+	}
+	if xs, _, _ := w.wlGetWindowContentScale(); xs != 2 {
+		t.Errorf("content scale = %v, want 2", xs)
+	}
+
+	// The fractional scale then arrives: the logical size stays, the buffer follows.
+	w.platform.wl.fractionalScale120 = 192
+	w.wlUpdateScale(1.6)
+	if lw, lh := w.platform.wl.logicalWidth, w.platform.wl.logicalHeight; lw != 280 || lh != 300 {
+		t.Errorf("logical size at 1.6x = %dx%d, want 280x300", lw, lh)
+	}
+	if fw, fh, _ := w.wlGetWindowSize(); fw != 448 || fh != 480 {
+		t.Errorf("window size at 1.6x = %dx%d, want 448x480", fw, fh)
+	}
+}

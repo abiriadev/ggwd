@@ -173,11 +173,11 @@ func (w *Window) wlRawScale() float64 {
 	if w.platform.wl.fractionalScale120 > 0 {
 		return float64(w.platform.wl.fractionalScale120) / 120.0
 	}
-	if w.platform.wl.bufferScale > 0 {
-		return float64(w.platform.wl.bufferScale)
-	}
 	if w.platform.wl.contentScale > 0 {
 		return w.platform.wl.contentScale
+	}
+	if w.platform.wl.bufferScale > 0 {
+		return float64(w.platform.wl.bufferScale)
 	}
 	return 1.0
 }

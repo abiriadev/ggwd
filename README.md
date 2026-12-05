@@ -39,6 +39,17 @@ On Linux and BSD, `GGWD_PLATFORM` controls the display backend:
 
 Use `ggwd.Capabilities()` to query platform features (such as `WindowPosition`, `WindowIcon`, `GlobalFocus`, `CursorWarp`, `AlwaysOnTop`, and `ServerDecorations`) and `native.CurrentPlatform()` / `native.WaylandDisplay()` / `native.WaylandSurface(w)` for backend inspection. Set `RunOptions.Wayland.AppID` to configure the Wayland `xdg_toplevel` `app_id`.
 
+## Development
+
+With [Nix](https://nixos.org), `nix develop` gives a shell with Go and, on
+Linux, the libraries ggwd opens at run time, their headers for the cgo
+struct checks (`-tags ggwdwlcheck,ggwdxlibcheck`), and an X server and a
+window manager to run the tests under, as CI does:
+
+```sh
+xvfb-run -a sh -c 'openbox & go test ./...'
+```
+
 ## License
 
 Apache-2.0, the same as Ebitengine. See [LICENSE](LICENSE) and

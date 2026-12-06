@@ -95,6 +95,18 @@ func waitForX11Event(timeout *float64) bool {
 // waitForAnyEvent waits for event data to arrive on any event file
 // descriptor.
 func waitForAnyEvent(timeout *float64) bool {
+	if len(_glfw.platformWindow.pendingX11Events) > 0 {
+		return true
+	}
+	// No event comes when a spot location stops waiting, so the wait ends
+	// then.
+	if deadline, ok := spotLocationDeadline(); ok {
+		wait := max(deadline.Sub(ximNow()).Seconds(), 0)
+		if timeout == nil || wait < *timeout {
+			timeout = &wait
+		}
+	}
+
 	fds := []unix.PollFd{
 		{Fd: int32(xConnectionNumber(_glfw.platformWindow.display)), Events: unix.POLLIN},
 		{Fd: int32(_glfw.platformWindow.emptyEventPipe[0]), Events: unix.POLLIN},
@@ -1147,6 +1159,10 @@ func releaseMonitor(window *Window) {
 
 // processEvent processes the specified X event.
 func processEvent(event *_XEvent) error {
+	return processEventWithOptions(event, false)
+}
+
+func processEventWithOptions(event *_XEvent, skipFilter bool) error {
 	var keycode int
 	var filtered bool
 
@@ -1155,7 +1171,7 @@ func processEvent(event *_XEvent) error {
 		keycode = int(event.xkey().Keycode)
 	}
 
-	if _glfw.platformWindow.im != 0 {
+	if !skipFilter && _glfw.platformWindow.im != 0 {
 		filtered = xFilterEvent(event, _None)
 	}
 
@@ -1276,7 +1292,11 @@ func processEvent(event *_XEvent) error {
 		// input method takes is already part of the text it commits, and
 		// acting on the key as well would apply it twice.
 		if filtered && window.textInputActive() {
+			window.deferXIMSpotLocation()
 			return nil
+		}
+		if keycode == 0 {
+			window.deferXIMSpotLocation()
 		}
 
 		// HACK: Do not report the key press events duplicated by XIM
@@ -2041,6 +2061,8 @@ func (w *Window) x11DestroyWindow() error {
 	if w.platform.ic != 0 {
 		xDestroyIC(w.platform.ic)
 		w.platform.ic = 0
+		w.platform.spotLocationPending = false
+		w.platform.spotLocationSent = false
 	}
 
 	if w.platform.syncCounter != 0 {
@@ -2704,15 +2726,59 @@ func x11RawMouseMotionSupported() bool {
 	return _glfw.platformWindow.xi.available
 }
 
+// drainPendingX11Events handles the events libX11 put back during a
+// synchronous XIM call.
+func drainPendingX11Events() error {
+	pw := &_glfw.platformWindow
+	for len(pw.pendingX11Events) > 0 {
+		e := pw.pendingX11Events[0]
+		pw.pendingX11Events = pw.pendingX11Events[1:]
+		if len(pw.pendingX11Events) == 0 {
+			pw.pendingX11Events = nil
+		}
+		if err := processEventWithOptions(&e.event, e.skipFilter); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dispatchX11Events handles the events that are queued, the events libX11
+// put back during a synchronous XIM call first.
+func dispatchX11Events() error {
+	pw := &_glfw.platformWindow
+	pw.pollDepth++
+	defer func() { pw.pollDepth-- }()
+
+	xPending(pw.display)
+
+	for {
+		if err := drainPendingX11Events(); err != nil {
+			return err
+		}
+		if xQLength(pw.display) == 0 {
+			return nil
+		}
+		var event _XEvent
+		xNextEvent(pw.display, &event)
+		if err := processEvent(&event); err != nil {
+			return err
+		}
+	}
+}
+
 func x11PollEvents() error {
 	drainEmptyEvents()
 
-	xPending(_glfw.platformWindow.display)
+	if err := dispatchX11Events(); err != nil {
+		return err
+	}
 
-	for xQLength(_glfw.platformWindow.display) != 0 {
-		var event _XEvent
-		xNextEvent(_glfw.platformWindow.display, &event)
-		if err := processEvent(&event); err != nil {
+	// The spot locations set while the events were handled go to the input
+	// method now, and then the events of its answer are handled. A poll that
+	// a callback runs leaves them to the poll it runs in.
+	if flushPendingSpotLocations() {
+		if err := dispatchX11Events(); err != nil {
 			return err
 		}
 	}

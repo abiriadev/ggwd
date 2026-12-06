@@ -59,6 +59,7 @@ const (
 	_XIMPreeditNothing   = 0x0008
 	_XIMStatusNothing    = 0x0400
 
+	_QueuedAlready      = 0
 	_QueuedAfterReading = 1
 
 	_XBufferOverflow = -1

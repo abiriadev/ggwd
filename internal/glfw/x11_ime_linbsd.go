@@ -19,6 +19,7 @@ package glfw
 import (
 	"slices"
 	"sync"
+	"time"
 	"unicode"
 	"unsafe"
 
@@ -155,6 +156,8 @@ func inputMethodDestroyCallback(im uintptr, clientData uintptr, callData uintptr
 	_glfw.platformWindow.im = 0
 	for _, w := range _glfw.windows {
 		w.platform.ic = 0
+		w.platform.spotLocationPending = false
+		w.platform.spotLocationSent = false
 	}
 	return 0
 }
@@ -258,6 +261,7 @@ func preeditStartCallback(ic uintptr, clientData uintptr, callData uintptr) uint
 	// A new composition means the input method dropped the discarded one.
 	w.platform.discardedText = ""
 	w.clearPreedit()
+	w.deferXIMSpotLocation()
 	return ^uintptr(0)
 }
 
@@ -266,6 +270,7 @@ func preeditDoneCallback(ic uintptr, clientData uintptr, callData uintptr) uintp
 	if w == nil {
 		return 0
 	}
+	w.deferXIMSpotLocation()
 	w.clearPreedit()
 	w.inputPreedit()
 	return 0
@@ -297,7 +302,9 @@ func (w *Window) ResetInputContext() error {
 	// whenever one was visible, leaving the input method with nothing further
 	// to report. One that returns nothing may instead report the composition
 	// as a commit, so remember it to recognize it if it comes back.
-	if s := xmbResetIC(w.platform.ic); s != 0 {
+	var s uintptr
+	callXIMSync(func() { s = xmbResetIC(w.platform.ic) })
+	if s != 0 {
 		xFree(s)
 		w.platform.discardedText = ""
 	} else {
@@ -360,6 +367,7 @@ func preeditDrawCallback(ic uintptr, clientData uintptr, callData uintptr) uintp
 		// one says nothing.
 		w.platform.discardedText = ""
 	}
+	w.deferXIMSpotLocation()
 	w.inputPreedit()
 	return 0
 }
@@ -369,6 +377,7 @@ func preeditCaretCallback(ic uintptr, clientData uintptr, callData uintptr) uint
 	if w == nil || callData == 0 {
 		return 0
 	}
+	w.deferXIMSpotLocation()
 	caret := (*_XIMPreeditCaretCallbackStruct)(unsafe.Pointer(callData))
 	position := resolvePreeditCaret(caret.Direction, int(caret.Position),
 		w.platform.preeditCaret, w.platform.preeditText)
@@ -487,6 +496,213 @@ var (
 	spotLocationValue _XPoint
 )
 
+// ximSpotLocationDefer is how long a spot location waits after the input
+// method's last key event or preedit callback before it goes to the input
+// method. XSetICValues waits for the input method's reply, and while it waits
+// libX11 handles the input method's other messages: an XIM_COMMIT and an
+// XIM_FORWARD_EVENT it receives then are put back on Xlib's queue in reverse.
+// The wait lets the messages of a key press arrive first.
+const ximSpotLocationDefer = 50 * time.Millisecond
+
+// ximNow is time.Now, which tests replace.
+var ximNow = time.Now
+
+// pendingX11Event is an event libX11 put back on Xlib's queue during a
+// synchronous XIM call, which processEvent handles before Xlib's queue.
+type pendingX11Event struct {
+	event _XEvent
+	// skipFilter keeps the event from XFilterEvent: see queuePutBackEvents.
+	skipFilter bool
+}
+
+func (w *Window) deferXIMSpotLocation() {
+	until := ximNow().Add(ximSpotLocationDefer)
+	if until.After(w.platform.ximDeferUntil) {
+		w.platform.ximDeferUntil = until
+	}
+}
+
+// spotLocationWaits reports whether the window has a spot location that goes
+// to the input method once nothing holds it back.
+//
+// A spot location waits while the input method composes, because an input
+// method can answer XSetICValues with the composition again (kime does). So
+// an input method that shows a candidate window keeps the window at the spot
+// the composition began at, until the composition ends.
+func (w *Window) spotLocationWaits() bool {
+	return w.platform.ic != 0 && w.platform.spotLocationPending &&
+		!w.native.composing && len(w.platform.preeditText) == 0
+}
+
+// canFlushSpotLocation reports whether the window's spot location can go to
+// the input method now.
+func (w *Window) canFlushSpotLocation() bool {
+	if !w.spotLocationWaits() {
+		return false
+	}
+	pw := &_glfw.platformWindow
+	if pw.pollDepth > 0 || pw.ximCallDepth > 0 || len(pw.pendingX11Events) > 0 {
+		return false
+	}
+	if ximNow().Before(w.platform.ximDeferUntil) {
+		return false
+	}
+	// An event on the queue or on the connection can be a message of the
+	// input method, which XSetICValues would handle out of order.
+	return xEventsQueued(pw.display, _QueuedAfterReading) == 0
+}
+
+func (w *Window) flushSpotLocation() {
+	w.platform.spotLocationPending = false
+	spotLocationValue = w.platform.spotLocation
+	list := xVaCreateNestedListPoint(0, &spotLocationName[0], &spotLocationValue, 0)
+	if list == 0 {
+		return
+	}
+	// A callback during the call can set the spot location again, which
+	// then waits if it is not this one.
+	w.platform.sentSpotLocation = spotLocationValue
+	w.platform.spotLocationSent = true
+	callXIMSync(func() {
+		xSetICValues(w.platform.ic, "preeditAttributes", list, 0)
+	})
+	xFree(list)
+}
+
+// flushPendingSpotLocations sends the spot locations that can go to the input
+// method now, and reports whether it sent one.
+func flushPendingSpotLocations() bool {
+	flushed := false
+	for _, w := range _glfw.windows {
+		if w.canFlushSpotLocation() {
+			w.flushSpotLocation()
+			flushed = true
+		}
+	}
+	return flushed
+}
+
+// spotLocationDeadline returns when the first spot location that waits only
+// for ximSpotLocationDefer can go to the input method. A wait for events ends
+// then, so that the spot location does not wait for the next event.
+func spotLocationDeadline() (time.Time, bool) {
+	var deadline time.Time
+	found := false
+	for _, w := range _glfw.windows {
+		if !w.spotLocationWaits() {
+			continue
+		}
+		if !found || w.platform.ximDeferUntil.Before(deadline) {
+			deadline = w.platform.ximDeferUntil
+			found = true
+		}
+	}
+	return deadline, found
+}
+
+// ximPutBackMark is in the first data item of the ClientMessage that
+// callXIMSync puts on Xlib's queue. The message has no window, as no event
+// from the X server has, and so no other code takes it for its own.
+const ximPutBackMark = 0x67677764
+
+// callXIMSync makes call, a synchronous XIM request, and takes off Xlib's
+// queue the events libX11 puts back on it during the call.
+//
+// While libX11 waits for the input method's reply, it handles the input
+// method's other messages. For XIM_COMMIT and XIM_FORWARD_EVENT, it puts a key
+// event back on the head of Xlib's queue, so the events of two or more
+// messages come in reverse order. callXIMSync puts a mark on the head of the
+// queue before the call. The events before the mark after the call are the
+// events put back, newest first. The events after the mark stay on the queue.
+func callXIMSync(call func()) {
+	pw := &_glfw.platformWindow
+	if pw.ximCallDepth > 0 {
+		// A callback of the call made another request: the call that is
+		// already in progress takes the events of both.
+		call()
+		return
+	}
+	pw.ximCallDepth++
+	defer func() { pw.ximCallDepth-- }()
+
+	var mark _XEvent
+	cm := mark.xclient()
+	cm.Type = _ClientMessage
+	cm.Format = 32
+	cm.Data[0] = ximPutBackMark
+	xPutBackEvent(pw.display, &mark)
+
+	call()
+
+	var back []_XEvent
+	for xEventsQueued(pw.display, _QueuedAlready) > 0 {
+		var event _XEvent
+		xNextEvent(pw.display, &event)
+		if isPutBackMark(&event) {
+			queuePutBackEvents(back)
+			return
+		}
+		back = append(back, event)
+	}
+	// Something took the mark. Put the events back as they were.
+	for i := len(back) - 1; i >= 0; i-- {
+		xPutBackEvent(pw.display, &back[i])
+	}
+}
+
+func isPutBackMark(event *_XEvent) bool {
+	if event.EventType() != _ClientMessage {
+		return false
+	}
+	cm := event.xclient()
+	return cm.Window == _None && cm.MessageType == _None && cm.Data[0] == ximPutBackMark
+}
+
+// isClientKeyEvent reports whether the event is a key event of one of the
+// windows, as the key events libX11 puts back for an input context are.
+func isClientKeyEvent(event *_XEvent) bool {
+	typ := event.EventType()
+	if typ != _KeyPress && typ != _KeyRelease {
+		return false
+	}
+	return _glfw.platformWindow.windowsByXID[event.xany().Window] != nil
+}
+
+// queuePutBackEvents queues the events libX11 put back during a synchronous
+// XIM call, given newest first, in the order the input method sent them. They
+// come after the events queued before, which came from earlier messages.
+//
+// libX11 marks each key event it puts back as fabricated, and XFilterEvent
+// clears the mark and passes the event on. The mark holds one event: up to
+// libX11 1.8.9 it is a flag, and from 1.8.10 it is the serial of the newest
+// event. So only the newest key event goes through XFilterEvent, and the other
+// key events skip it, the ones queued before too. A key event with no mark
+// that went through XFilterEvent would go to the input method again.
+//
+// Up to libX11 1.8.9, the committed strings are a stack, so the strings of two
+// commits in one call still come in reverse.
+func queuePutBackEvents(back []_XEvent) {
+	pw := &_glfw.platformWindow
+	first := len(pw.pendingX11Events)
+	for i := len(back) - 1; i >= 0; i-- {
+		pw.pendingX11Events = append(pw.pendingX11Events, pendingX11Event{event: back[i]})
+	}
+	newest := -1
+	for i := len(pw.pendingX11Events) - 1; i >= first; i-- {
+		if isClientKeyEvent(&pw.pendingX11Events[i].event) {
+			newest = i
+			break
+		}
+	}
+	if newest < 0 {
+		return
+	}
+	for i := range pw.pendingX11Events {
+		e := &pw.pendingX11Events[i]
+		e.skipFilter = i != newest && isClientKeyEvent(&e.event)
+	}
+}
+
 // platformSetTextInputRect puts the input method's composition or candidate
 // window under the caret: the spot location is the left end of its baseline.
 func (w *Window) x11SetTextInputRect() {
@@ -494,13 +710,12 @@ func (w *Window) x11SetTextInputRect() {
 		return
 	}
 	r := w.native.textRect
-	spotLocationValue = _XPoint{X: int16(r[0]), Y: int16(r[1] + r[3])}
-	list := xVaCreateNestedListPoint(0, &spotLocationName[0], &spotLocationValue, 0)
-	if list == 0 {
-		return
+	w.platform.spotLocation = _XPoint{X: int16(r[0]), Y: int16(r[1] + r[3])}
+	w.platform.spotLocationPending = !w.platform.spotLocationSent ||
+		w.platform.sentSpotLocation != w.platform.spotLocation
+	if w.canFlushSpotLocation() {
+		w.flushSpotLocation()
 	}
-	xSetICValues(w.platform.ic, "preeditAttributes", list, 0)
-	xFree(list)
 }
 
 func (w *Window) x11SetTextInputContext() {}

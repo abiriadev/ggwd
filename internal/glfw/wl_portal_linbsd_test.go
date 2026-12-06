@@ -209,10 +209,12 @@ func TestWLOutboundDragGuardsAndNonWaylandFallbacks(t *testing.T) {
 func TestWLImplicitGrabSerialIgnoresCSDAndPreservesFirstButton(t *testing.T) {
 	prevWL := _glfw.platformWindow.wl
 	t.Cleanup(func() { _glfw.platformWindow.wl = prevWL })
+	_glfw.platformWindow.wl = wlLibraryState{}
 
 	var w Window
 	seat := &_glfw.platformWindow.wl.seat
 	seat.proxy = 10
+	seat.pointer = 1
 	seat.serials = wlSerialState{}
 
 	// CSD subsurface button press must NOT set lastPointerButton.

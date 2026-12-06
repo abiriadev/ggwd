@@ -37,15 +37,17 @@ type platformWindowState struct {
 	// empty once such a commit has been seen or a new composition has begun.
 	discardedText string
 
-	// Deferred XNSpotLocation update state. Calling synchronous XSetICValues
-	// while composing or while XIM is processing a forwarded key press runs
-	// libX11's _XimRead (XIfEvent on ClientMessage), which can pull queued
-	// XIM_COMMIT and XIM_FORWARD_EVENT replies and prepend them onto Xlib's
-	// queue via XPutBackEvent in LIFO order.
+	// The spot location waits to go to the input method while the input
+	// method is busy: see ximSpotLocationDefer and spotLocationWaits.
+	// spotLocation is the last one set, which is pending until it goes.
+	// sentSpotLocation is the last one sent, if spotLocationSent.
 	spotLocation        _XPoint
-	hasSpotLocation     bool
 	spotLocationPending bool
-	ximDeferUntil       time.Time
+	sentSpotLocation    _XPoint
+	spotLocationSent    bool
+	// ximDeferUntil is when the input method's last key event or preedit
+	// callback stops holding the spot location back.
+	ximDeferUntil time.Time
 
 	// Callbacks for the text the input method produces: composition updates
 	// and committed text, plus the one asking whether the application is
@@ -128,11 +130,15 @@ type platformLibraryWindowState struct {
 	hiddenCursorHandle _XID
 	// XID to *Window mapping (replaces the C implementation's XContext)
 	windowsByXID map[_XID]*Window
-	// inPollEvents is true while x11PollEvents is dispatching events, so
-	// synchronous XSetICValues calls are deferred until the poll batch ends.
-	inPollEvents bool
-	// pendingX11Events holds events drained from Xlib whose order was
-	// normalized after a synchronous XIM call (see captureNormalizedPutBackEvents).
+	// pollDepth counts the x11PollEvents calls handling events, more than one
+	// when a callback polls. The spot locations wait until the outermost one
+	// handled its events.
+	pollDepth int
+	// ximCallDepth counts the synchronous XIM calls in progress: see
+	// callXIMSync.
+	ximCallDepth int
+	// pendingX11Events are the events libX11 put back during a synchronous
+	// XIM call, in the order the input method sent them: see callXIMSync.
 	pendingX11Events []pendingX11Event
 	// XIM input method
 	im uintptr

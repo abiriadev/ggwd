@@ -6,478 +6,625 @@
 package glfw
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
-func makeXKeyEvent(typ int32, win _XID, keycode uint32, t _Time) _XEvent {
+const (
+	testXIMWindow   _XID   = 0x42
+	testIMWindow    _XID   = 0x43 // the window libX11 gets the input method's messages on
+	testXIMProtocol _Atom  = 0x99 // _XIM_PROTOCOL
+	testIMHandle           = uintptr(0x1001)
+	testICHandle           = uintptr(0x2002)
+	testDisplay            = uintptr(0x3003)
+	keycodeSpace    uint32 = 65
+	keycodeB        uint32 = 56
+)
+
+// stub sets *p to v until the test ends.
+func stub[T any](t *testing.T, p *T, v T) {
+	t.Helper()
+	old := *p
+	*p = v
+	t.Cleanup(func() { *p = old })
+}
+
+func keyEvent(typ int32, keycode uint32, serial _Culong, time _Time) _XEvent {
 	var ev _XEvent
 	k := ev.xkey()
 	k.Type = typ
-	k.Window = win
+	k.Window = testXIMWindow
 	k.Keycode = keycode
-	k.Time = t
+	k.Serial = serial
+	k.Time = time
 	return ev
 }
 
-func makeXClientEvent(win _XID, tag _Clong) _XEvent {
-	var ev _XEvent
-	cm := ev.xclient()
-	cm.Type = _ClientMessage
-	cm.Window = win
-	cm.Data[0] = tag
-	return ev
+// ximMessage is a message of the input method, which arrives as a
+// ClientMessage.
+type ximMessage struct {
+	commit       string   // XIM_COMMIT
+	forward      *_XEvent // XIM_FORWARD_EVENT
+	preeditClear bool     // XIM_PREEDIT_DRAW that empties the composition
+	reply        bool     // the reply to a synchronous request
 }
 
-// TestX11KimeSpaceOrdering reproduces the kime-xim 3.1.1 + libX11 ordering bug:
-// while composing "녕" after committed "안", pressing Space causes kime-xim to
-// send XIM_PREEDIT_DRAW(""), XIM_COMMIT("녕"), and XIM_FORWARD_EVENT(Space).
-// When clearing preedit moves the caret and the application calls
-// SetTextInputRect, calling synchronous XSetICValues enters libX11's _XimRead
-// (XIfEvent matching ClientMessage), which consumes both XIM_COMMIT and
-// XIM_FORWARD_EVENT and prepends their fabricated KeyPress events onto Xlib's
-// queue via XPutBackEvent in LIFO order ([KeyPress(Space), KeyPress(0)]).
-// Without deferring XSetICValues and/or normalizing the LIFO put-back prefix,
-// Space is delivered before "녕", producing "안 녕" instead of "안녕 ".
-func TestX11KimeSpaceOrdering(t *testing.T) {
-	const (
-		winXID       _XID   = 0x42
-		spaceKeycode uint32 = 65
-		fakeIM              = uintptr(0x1001)
-		fakeIC              = uintptr(0x2002)
-		fakeDisplay         = uintptr(0x3003)
+func commit(s string) ximMessage    { return ximMessage{commit: s} }
+func forward(ev _XEvent) ximMessage { return ximMessage{forward: &ev} }
 
-		cmPreeditClear = 1
-		cmCommitAndFwd = 2
-	)
+// fakeXlib models what of Xlib and its XIM client the order of the input
+// method's events depends on: the event queue and XPutBackEvent, the wait for
+// the reply of a synchronous XIM request (_XimRead), the mark on the key
+// events libX11 puts back, and the committed strings.
+//
+// With serialMark, it is libX11 1.8.10 and newer: the mark is the serial of
+// the newest event put back, and the committed strings are a FIFO. Without,
+// it is libX11 1.8.9 and older: the mark is a flag, and the committed strings
+// are a stack.
+type fakeXlib struct {
+	t          *testing.T
+	serialMark bool
 
-	// Save and restore global GLFW state and X11 function pointers.
-	origGLFW := _glfw
-	origNow := ximNow
-	origEventsQueued := xEventsQueued
-	origFilterEvent := xFilterEvent
-	origFlush := xFlush
-	origFree := xFree
-	origNextEvent := xNextEvent
-	origPending := xPending
-	origQLength := xQLength
-	origSetICValues := xSetICValues
-	origVaCreateNestedListPoint := xVaCreateNestedListPoint
-	origUTF8LookupString := xutf8LookupString
-	defer func() {
-		_glfw = origGLFW
-		ximNow = origNow
-		xEventsQueued = origEventsQueued
-		xFilterEvent = origFilterEvent
-		xFlush = origFlush
-		xFree = origFree
-		xNextEvent = origNextEvent
-		xPending = origPending
-		xQLength = origQLength
-		xSetICValues = origSetICValues
-		xVaCreateNestedListPoint = origVaCreateNestedListPoint
-		xutf8LookupString = origUTF8LookupString
-	}()
+	queue    []_XEvent
+	messages []ximMessage // by the first data item of their ClientMessage
 
-	now := time.Unix(1000, 0)
-	ximNow = func() time.Time { return now }
+	fabricated       bool
+	fabricatedSerial _Culong
+	commits          []string
+	lastRequest      _Culong // LastKnownRequestProcessed
 
-	// Simulated Xlib event queue + XIM state faithfully modeling libX11's
-	// _XimRead / _XimPutBackEvent / IS_FABRICATED(im) / ic->commit_info.
-	var (
-		xQueue      []_XEvent
-		commitInfo  string
-		fabricated  bool
-		setICCalls int
-		stagedSpot _XPoint
-		lastSpot   _XPoint
-		committed  string
-		forwarded  int
-	)
+	now            time.Time
+	failNestedList bool
+	nestedList     _XPoint
 
-	putBack := func(ev _XEvent) {
-		fabricated = true
-		xQueue = append([]_XEvent{ev}, xQueue...)
-	}
+	// onKey is the input method's answer to a key event it gets.
+	onKey func(k _XKeyEvent) []ximMessage
+	// onRequest is what the input method sends before its reply to a
+	// synchronous request, and after it in the same read.
+	onRequest func() (before, after []ximMessage)
 
-	deliverCommitAndForward := func() {
-		// kime-xim sends XIM_COMMIT("녕") followed by XIM_FORWARD_EVENT(Space).
-		// libX11 prepends each via XPutBackEvent (LIFO), reversing their order
-		// whenever both are handled before returning to the main event loop.
-		commitInfo = "녕"
-		putBack(makeXKeyEvent(_KeyPress, winXID, 0, 0))
-		putBack(makeXKeyEvent(_KeyPress, winXID, spaceKeycode, 100))
-	}
+	forwarded []_XKeyEvent // the key events that went to the input method
+	spots     []_XPoint    // the spot locations XSetICValues set
+	text      string       // the text the window got
+}
+
+func newFakeXlib(t *testing.T, serialMark bool) (*fakeXlib, *Window) {
+	f := &fakeXlib{t: t, serialMark: serialMark, now: time.Unix(1000, 0), lastRequest: 500}
 
 	w := &Window{
 		native: newNativeWindowState(),
 		platform: platformWindowState{
-			handle: winXID,
-			ic:     fakeIC,
+			handle: testXIMWindow,
+			ic:     testICHandle,
 		},
 	}
-	w.platform.preeditText = []rune("녕")
-	w.platform.preeditFeedback = []_XIMFeedback{_XIMUnderline}
-	w.native.composing = true
-	w.platform.textInputCallback = func(_ *Window, text string) {
-		committed += text
-	}
-	w.platform.preeditCallback = func(win *Window, text string, _, _ int) {
-		// Mirrors ggui's TextInputWidget: when preedit clears, the caret
-		// shrinks back left and SetTextInputRect is called immediately.
-		if text == "" {
-			win.SetTextInputRect(12, 20, 1, 16)
-		}
-	}
+	w.native.textEnabled = true
+	w.platform.textInputCallback = func(_ *Window, text string) { f.text += text }
 
-	_glfw = library{
+	stub(t, &_glfw, library{
 		initialized: true,
 		windows:     []*Window{w},
 		platformWindow: platformLibraryWindowState{
-			display:        fakeDisplay,
-			im:             fakeIM,
-			windowsByXID:   map[_XID]*Window{winXID: w},
+			display:        testDisplay,
+			im:             testIMHandle,
+			windowsByXID:   map[_XID]*Window{testXIMWindow: w},
 			emptyEventPipe: [2]int{-1, -1},
 		},
-	}
-	_glfw.platformWindow.keycodes[spaceKeycode] = KeySpace
+	})
+	_glfw.platformWindow.keycodes[keycodeSpace] = KeySpace
+	_glfw.platformWindow.keycodes[keycodeB] = KeyB
+	// No key repeat detection, which peeks at the queue.
+	_glfw.platformWindow.xkb.detectable = true
 
-	xPending = func(uintptr) int32 { return int32(len(xQueue)) }
-	xQLength = func(uintptr) int32 { return int32(len(xQueue)) }
-	xEventsQueued = func(uintptr, int32) int32 { return int32(len(xQueue)) }
-	xFlush = func(uintptr) int32 { return 0 }
-	xFree = func(uintptr) int32 { return 0 }
-	xVaCreateNestedListPoint = func(_ int32, _ *byte, v1 *_XPoint, _ uintptr) uintptr {
-		if v1 != nil {
-			stagedSpot = *v1
+	stub(t, &ximNow, func() time.Time { return f.now })
+	stub(t, &xPending, func(uintptr) int32 { return int32(len(f.queue)) })
+	stub(t, &xQLength, func(uintptr) int32 { return int32(len(f.queue)) })
+	stub(t, &xEventsQueued, func(uintptr, int32) int32 { return int32(len(f.queue)) })
+	stub(t, &xNextEvent, f.nextEvent)
+	stub(t, &xPutBackEvent, func(_ uintptr, ev *_XEvent) int32 {
+		f.queue = slices.Insert(f.queue, 0, *ev)
+		return 0
+	})
+	stub(t, &xFlush, func(uintptr) int32 { return 0 })
+	stub(t, &xFree, func(uintptr) int32 { return 0 })
+	stub(t, &xSetICFocus, func(uintptr) {})
+	stub(t, &xUnsetICFocus, func(uintptr) {})
+	stub(t, &xFilterEvent, f.filterEvent)
+	stub(t, &xutf8LookupString, f.lookupString)
+	stub(t, &xVaCreateNestedListPoint, func(_ int32, _ *byte, v *_XPoint, _ uintptr) uintptr {
+		if f.failNestedList {
+			return 0
 		}
+		f.nestedList = *v
 		return 1
-	}
-	xNextEvent = func(_ uintptr, out *_XEvent) int32 {
-		*out = xQueue[0]
-		xQueue = xQueue[1:]
+	})
+	stub(t, &xSetICValues, func(uintptr, string, uintptr, uintptr) uintptr {
+		f.spots = append(f.spots, f.nestedList)
+		f.request()
 		return 0
-	}
-	xSetICValues = func(_ uintptr, _ string, v1 uintptr, _ uintptr) uintptr {
-		setICCalls++
-		if v1 != 0 {
-			lastSpot = stagedSpot
-		}
-		// Model libX11's _XimProtoSetICValues -> _XimRead -> XIfEvent(_CheckCMEvent):
-		// drains queued ClientMessages (skipping non-CM events) until the reply arrives.
-		kept := xQueue[:0]
-		var cms []_XEvent
-		for _, ev := range xQueue {
-			if ev.EventType() == _ClientMessage {
-				cms = append(cms, ev)
-			} else {
-				kept = append(kept, ev)
-			}
-		}
-		xQueue = kept
-		for _, cm := range cms {
-			if cm.xclient().Data[0] == cmCommitAndFwd {
-				deliverCommitAndForward()
-			}
-		}
+	})
+	stub(t, &xmbResetIC, func(uintptr) uintptr {
+		f.request()
 		return 0
-	}
-	xFilterEvent = func(ev *_XEvent, _ _XID) bool {
-		switch ev.EventType() {
-		case _ClientMessage:
-			switch ev.xclient().Data[0] {
-			case cmPreeditClear:
-				draw := _XIMPreeditDrawCallbackStruct{Caret: 0, ChgFirst: 0, ChgLength: 1}
-				preeditDrawCallback(fakeIC, uintptr(winXID), uintptr(unsafe.Pointer(&draw)))
-				return true
-			case cmCommitAndFwd:
-				// Normal event-loop processing delivers XIM_COMMIT first;
-				// its fabricated KeyPress(0) is processed before Space's CM.
-				commitInfo = "녕"
-				putBack(makeXKeyEvent(_KeyPress, winXID, 0, 0))
-				// Queue Space's forwarded KeyPress AFTER KeyPress(0) settles.
-				xQueue = append(xQueue, makeXClientEvent(winXID, 3))
-				return true
-			case 3:
-				putBack(makeXKeyEvent(_KeyPress, winXID, spaceKeycode, 100))
-				return true
-			}
-		case _KeyPress:
-			if fabricated {
-				fabricated = false
-				return false
-			}
-			if ev.xkey().Keycode == 0 {
-				return false
-			}
-			// Forward raw Space press to kime-xim; kime-xim replies with
-			// XIM_PREEDIT_DRAW("") followed by XIM_COMMIT("녕") + XIM_FORWARD_EVENT(Space).
-			forwarded++
-			xQueue = append(xQueue,
-				makeXClientEvent(winXID, cmPreeditClear),
-				makeXClientEvent(winXID, cmCommitAndFwd),
-			)
-			return true
-		}
-		return false
-	}
-	xutf8LookupString = func(_ uintptr, ev *_XKeyEvent, buf []byte, _ int32, _ *_KeySym, status *int32) int32 {
-		if ev.Keycode == 0 {
-			s := commitInfo
-			commitInfo = ""
-			if s == "" {
-				*status = 0
-				return 0
-			}
-			n := copy(buf, s)
-			*status = _XLookupChars
-			return int32(n)
-		}
-		if ev.Keycode == spaceKeycode {
-			buf[0] = ' '
-			*status = _XLookupBoth
-			return 1
-		}
-		*status = 0
-		return 0
-	}
+	})
+	return f, w
+}
 
-	// Already committed "안"; now user presses Space while composing "녕".
-	committed = "안"
-	xQueue = []_XEvent{makeXKeyEvent(_KeyPress, winXID, spaceKeycode, 100)}
+func (f *fakeXlib) nextEvent(_ uintptr, ev *_XEvent) int32 {
+	if len(f.queue) == 0 {
+		f.t.Fatal("XNextEvent on an empty queue would block")
+	}
+	*ev = f.queue[0]
+	f.queue = f.queue[1:]
+	return 0
+}
 
-	if err := x11PollEvents(); err != nil {
-		t.Fatalf("x11PollEvents: %v", err)
-	}
-
-	if committed != "안녕 " {
-		t.Fatalf("committed text = %q, want %q (setICCalls=%d, lastSpot=%+v, forwarded=%d)",
-			committed, "안녕 ", setICCalls, lastSpot, forwarded)
-	}
-	if forwarded != 1 {
-		t.Fatalf("Space forwarded %d times, want 1", forwarded)
-	}
-	if setICCalls != 0 {
-		t.Fatalf("XSetICValues called %d times while XIM activity was in flight, want 0", setICCalls)
-	}
-
-	// Once the XIM defer window elapses and the queue is idle, the deferred
-	// spot location flushes cleanly to XSetICValues.
-	now = now.Add(ximSpotLocationDefer)
-	if err := x11PollEvents(); err != nil {
-		t.Fatalf("idle x11PollEvents: %v", err)
-	}
-	if setICCalls != 1 || lastSpot != (_XPoint{X: 12, Y: 36}) {
-		t.Fatalf("after idle flush: setICCalls=%d lastSpot=%+v, want 1 and {12, 36}", setICCalls, lastSpot)
-	}
-
-	// While idle, moving to a new caret position updates XSetICValues immediately,
-	// and a height/subpixel change mapping to the same integer spot point is deduplicated.
-	w.SetTextInputRect(40, 20, 1, 16)
-	if setICCalls != 2 || lastSpot != (_XPoint{X: 40, Y: 36}) {
-		t.Fatalf("idle SetTextInputRect: setICCalls=%d lastSpot=%+v, want 2 and {40, 36}", setICCalls, lastSpot)
-	}
-	w.SetTextInputRect(40.4, 20.2, 2, 16.3)
-	if setICCalls != 2 {
-		t.Fatalf("duplicate integer spot triggered XSetICValues (%d calls, want 2)", setICCalls)
+// send queues the input method's messages.
+func (f *fakeXlib) send(messages ...ximMessage) {
+	for _, m := range messages {
+		var ev _XEvent
+		cm := ev.xclient()
+		cm.Type = _ClientMessage
+		cm.Window = testIMWindow
+		cm.MessageType = testXIMProtocol
+		cm.Format = 32
+		cm.Data[0] = _Clong(len(f.messages))
+		f.messages = append(f.messages, m)
+		f.queue = append(f.queue, ev)
 	}
 }
 
-// TestX11SyncXIMCallReversesPutBackLIFOEvents verifies Layer 2: even if a
-// synchronous XIM call (such as XSetICValues or XmbResetIC) runs while both
-// XIM_COMMIT and XIM_FORWARD_EVENT arrive in _XimRead and libX11 prepends them
-// via XPutBackEvent in LIFO order, captureNormalizedPutBackEvents restores FIFO
-// delivery without double-forwarding the key event.
-func TestX11SyncXIMCallReversesPutBackLIFOEvents(t *testing.T) {
-	const (
-		winXID       _XID   = 0x77
-		spaceKeycode uint32 = 65
-		fakeIM              = uintptr(0x1001)
-		fakeIC              = uintptr(0x2002)
-		fakeDisplay         = uintptr(0x3003)
-	)
+func (f *fakeXlib) putBack(ev _XEvent) {
+	k := ev.xkey()
+	f.fabricated = true
+	if f.serialMark && k.Serial != 0 {
+		f.fabricatedSerial = k.Serial
+	}
+	f.queue = slices.Insert(f.queue, 0, ev)
+}
 
-	origGLFW := _glfw
-	origNow := ximNow
-	origEventsQueued := xEventsQueued
-	origFilterEvent := xFilterEvent
-	origFlush := xFlush
-	origFree := xFree
-	origNextEvent := xNextEvent
-	origPending := xPending
-	origQLength := xQLength
-	origSetICValues := xSetICValues
-	origVaCreateNestedListPoint := xVaCreateNestedListPoint
-	origUTF8LookupString := xutf8LookupString
-	defer func() {
-		_glfw = origGLFW
-		ximNow = origNow
-		xEventsQueued = origEventsQueued
-		xFilterEvent = origFilterEvent
-		xFlush = origFlush
-		xFree = origFree
-		xNextEvent = origNextEvent
-		xPending = origPending
-		xQLength = origQLength
-		xSetICValues = origSetICValues
-		xVaCreateNestedListPoint = origVaCreateNestedListPoint
-		xutf8LookupString = origUTF8LookupString
-	}()
-
-	var (
-		xQueue     []_XEvent
-		commitInfo string
-		fabricated bool
-		committed  string
-		reforward  int
-	)
-
-	w := &Window{
-		native: newNativeWindowState(),
-		platform: platformWindowState{
-			handle: winXID,
-			ic:     fakeIC,
-		},
-	}
-	w.platform.textInputCallback = func(_ *Window, text string) {
-		committed += text
-	}
-
-	_glfw = library{
-		initialized: true,
-		windows:     []*Window{w},
-		platformWindow: platformLibraryWindowState{
-			display:        fakeDisplay,
-			im:             fakeIM,
-			windowsByXID:   map[_XID]*Window{winXID: w},
-			emptyEventPipe: [2]int{-1, -1},
-		},
-	}
-	_glfw.platformWindow.keycodes[spaceKeycode] = KeySpace
-
-	xPending = func(uintptr) int32 { return int32(len(xQueue)) }
-	xQLength = func(uintptr) int32 { return int32(len(xQueue)) }
-	xEventsQueued = func(uintptr, int32) int32 { return int32(len(xQueue)) }
-	xFlush = func(uintptr) int32 { return 0 }
-	xFree = func(uintptr) int32 { return 0 }
-	xVaCreateNestedListPoint = func(_ int32, _ *byte, v1 *_XPoint, _ uintptr) uintptr {
-		return uintptr(unsafe.Pointer(v1))
-	}
-	xNextEvent = func(_ uintptr, out *_XEvent) int32 {
-		*out = xQueue[0]
-		xQueue = xQueue[1:]
-		return 0
-	}
-	xSetICValues = func(_ uintptr, _ string, _ uintptr, _ uintptr) uintptr {
-		// Simulate _XimRead prepending XIM_COMMIT("녕"), XIM_FORWARD_EVENT(Press Space),
-		// and XIM_FORWARD_EVENT(Release Space) via XPutBackEvent (LIFO).
-		commitInfo = "녕"
-		fabricated = true
-		xQueue = []_XEvent{
-			makeXKeyEvent(_KeyRelease, winXID, spaceKeycode, 105),
-			makeXKeyEvent(_KeyPress, winXID, spaceKeycode, 100),
-			makeXKeyEvent(_KeyPress, winXID, 0, 0),
-		}
-		return 0
-	}
-	xFilterEvent = func(ev *_XEvent, _ _XID) bool {
-		if ev.EventType() == _KeyPress {
-			if fabricated {
-				fabricated = false
-				return false
-			}
-			if ev.xkey().Keycode != 0 {
-				reforward++
-				return true
-			}
-		}
-		return false
-	}
-	xutf8LookupString = func(_ uintptr, ev *_XKeyEvent, buf []byte, _ int32, _ *_KeySym, status *int32) int32 {
-		if ev.Keycode == 0 {
-			s := commitInfo
-			commitInfo = ""
-			n := copy(buf, s)
-			*status = _XLookupChars
-			return int32(n)
-		}
-		if ev.Keycode == spaceKeycode {
-			buf[0] = ' '
-			*status = _XLookupBoth
-			return 1
-		}
-		*status = 0
-		return 0
-	}
-
-	// Idle SetTextInputRect invokes XSetICValues immediately; _XimRead leaves
-	// LIFO-inverted events that captureNormalizedPutBackEvents normalizes.
-	committed = "안"
-	w.SetTextInputRect(10, 20, 1, 16)
-	if len(_glfw.platformWindow.pendingX11Events) != 3 {
-		t.Fatalf("pendingX11Events = %d, want 3", len(_glfw.platformWindow.pendingX11Events))
-	}
-	if !waitForAnyEvent(nil) {
-		t.Fatal("waitForAnyEvent returned false with pending normalized events")
-	}
-	if err := x11PollEvents(); err != nil {
-		t.Fatalf("x11PollEvents: %v", err)
-	}
-	if committed != "안녕 " {
-		t.Fatalf("committed = %q, want %q", committed, "안녕 ")
-	}
-	if reforward != 0 {
-		t.Fatalf("forwarded Space was re-forwarded %d times (IS_FABRICATED clobbered)", reforward)
+// handle is libX11's handling of a message of the input method.
+func (f *fakeXlib) handle(m ximMessage) {
+	switch {
+	case m.commit != "":
+		f.commits = append(f.commits, m.commit)
+		f.putBack(keyEvent(_KeyPress, 0, f.lastRequest, 0))
+	case m.forward != nil:
+		f.putBack(*m.forward)
+	case m.preeditClear:
+		w := _glfw.platformWindow.windowsByXID[testXIMWindow]
+		draw := _XIMPreeditDrawCallbackStruct{ChgLength: int32(len(w.platform.preeditText))}
+		preeditDrawCallback(testICHandle, uintptr(testXIMWindow), uintptr(unsafe.Pointer(&draw)))
 	}
 }
 
-func TestNormalizeXIMPutBackEventsEdgeCases(t *testing.T) {
-	const w1, w2 _XID = 1, 2
-	kp0 := makeXKeyEvent(_KeyPress, w1, 0, 0)
-	kpSpace := makeXKeyEvent(_KeyPress, w1, 65, 100)
-	krSpace := makeXKeyEvent(_KeyRelease, w1, 65, 105)
-	kpOtherWin := makeXKeyEvent(_KeyPress, w2, 65, 100)
-	var motion _XEvent
-	motion.xany().Type = _MotionNotify
-	motion.xany().Window = w1
+// request is a synchronous XIM request: _XimRead takes the input method's
+// messages off the queue, wherever they are, and handles them until the
+// reply.
+func (f *fakeXlib) request() {
+	f.lastRequest++
+	var before, after []ximMessage
+	if f.onRequest != nil {
+		before, after = f.onRequest()
+	}
+	f.send(before...)
+	f.send(ximMessage{reply: true})
+	f.send(after...)
+	for {
+		i := slices.IndexFunc(f.queue, func(ev _XEvent) bool {
+			return ev.EventType() == _ClientMessage && ev.xclient().MessageType == testXIMProtocol
+		})
+		if i < 0 {
+			f.t.Fatal("no reply to the request")
+		}
+		m := f.messages[f.queue[i].xclient().Data[0]]
+		f.queue = slices.Delete(f.queue, i, i+1)
+		if m.reply {
+			return
+		}
+		f.handle(m)
+	}
+}
 
-	t.Run("already FIFO stays unchanged", func(t *testing.T) {
-		got := normalizeXIMPutBackEvents([]_XEvent{kp0, kpSpace})
-		if got[0].event.xkey().Keycode != 0 || got[0].skipFilter || got[1].event.xkey().Keycode != 65 || got[1].skipFilter {
-			t.Fatalf("unexpected result: %+v", got)
+func (f *fakeXlib) filterEvent(ev *_XEvent, _ _XID) bool {
+	switch ev.EventType() {
+	case _ClientMessage:
+		if ev.xclient().MessageType != testXIMProtocol {
+			return false
+		}
+		f.handle(f.messages[ev.xclient().Data[0]])
+		return true
+	case _KeyPress, _KeyRelease:
+		k := ev.xkey()
+		if k.Window != testXIMWindow {
+			return false
+		}
+		marked := f.fabricated
+		if f.serialMark && k.Serial != 0 {
+			marked = k.Serial == f.fabricatedSerial
+		}
+		if marked {
+			f.fabricated = false
+			f.fabricatedSerial = 0
+			return false
+		}
+		// A key event without the mark goes to the input method.
+		f.forwarded = append(f.forwarded, *k)
+		if f.onKey != nil {
+			f.send(f.onKey(*k)...)
+		}
+		return true
+	}
+	return false
+}
+
+func (f *fakeXlib) lookupString(_ uintptr, k *_XKeyEvent, buf []byte, _ int32, _ *_KeySym, status *int32) int32 {
+	var s string
+	switch k.Keycode {
+	case 0:
+		if len(f.commits) == 0 {
+			*status = 0
+			return 0
+		}
+		if f.serialMark {
+			s, f.commits = f.commits[0], f.commits[1:]
+		} else {
+			s, f.commits = f.commits[len(f.commits)-1], f.commits[:len(f.commits)-1]
+		}
+		*status = _XLookupChars
+		return int32(copy(buf, s))
+	case keycodeSpace:
+		s = " "
+	case keycodeB:
+		s = "b"
+	default:
+		*status = 0
+		return 0
+	}
+	*status = _XLookupBoth
+	return int32(copy(buf, s))
+}
+
+func forEachLibX11(t *testing.T, test func(t *testing.T, serialMark bool)) {
+	t.Run("libX11 1.8.9", func(t *testing.T) { test(t, false) })
+	t.Run("libX11 1.8.10", func(t *testing.T) { test(t, true) })
+}
+
+// TestX11KimeSpaceOrdering types Space after "안" while "녕" is composed. kime
+// answers the key press with XIM_PREEDIT_DRAW(""), XIM_COMMIT("녕") and
+// XIM_FORWARD_EVENT(Space). The empty composition moves the caret back, and
+// the application sets the spot location. With an XSetICValues at once,
+// libX11 handles the commit and the forwarded key while it waits for the
+// reply, and puts them back in reverse: "안 녕". The spot location waits.
+func TestX11KimeSpaceOrdering(t *testing.T) {
+	forEachLibX11(t, func(t *testing.T, serialMark bool) {
+		f, w := newFakeXlib(t, serialMark)
+		f.text = "안"
+		w.platform.preeditText = []rune("녕")
+		w.platform.preeditFeedback = []_XIMFeedback{_XIMUnderline}
+		w.native.composing = true
+		w.platform.preeditCallback = func(w *Window, text string, _, _ int) {
+			if text == "" {
+				w.SetTextInputRect(12, 20, 1, 16)
+			}
+		}
+		f.onKey = func(k _XKeyEvent) []ximMessage {
+			var ev _XEvent
+			*ev.xkey() = k
+			return []ximMessage{{preeditClear: true}, commit("녕"), forward(ev)}
+		}
+		f.queue = []_XEvent{keyEvent(_KeyPress, keycodeSpace, 10, 100)}
+
+		if err := x11PollEvents(); err != nil {
+			t.Fatal(err)
+		}
+		if f.text != "안녕 " {
+			t.Errorf("text = %q, want %q", f.text, "안녕 ")
+		}
+		if len(f.forwarded) != 1 {
+			t.Errorf("%d key events went to the input method, want 1", len(f.forwarded))
+		}
+		if len(f.spots) != 0 {
+			t.Fatalf("XSetICValues set %v while the input method was busy", f.spots)
+		}
+
+		f.now = f.now.Add(ximSpotLocationDefer)
+		if err := x11PollEvents(); err != nil {
+			t.Fatal(err)
+		}
+		if want := []_XPoint{{X: 12, Y: 36}}; !slices.Equal(f.spots, want) {
+			t.Fatalf("spot locations = %v, want %v", f.spots, want)
+		}
+
+		// Once the input method is idle, a spot location goes at once, and
+		// one at the same point in whole pixels does not go again.
+		w.SetTextInputRect(40, 20, 1, 16)
+		w.SetTextInputRect(40.4, 20.2, 2, 16.3)
+		if want := []_XPoint{{X: 12, Y: 36}, {X: 40, Y: 36}}; !slices.Equal(f.spots, want) {
+			t.Fatalf("spot locations = %v, want %v", f.spots, want)
 		}
 	})
+}
 
-	t.Run("inverted commit and space reversed with skipFilter on commit", func(t *testing.T) {
-		got := normalizeXIMPutBackEvents([]_XEvent{kpSpace, kp0})
-		if got[0].event.xkey().Keycode != 0 || !got[0].skipFilter || got[1].event.xkey().Keycode != 65 || got[1].skipFilter {
-			t.Fatalf("unexpected result: %+v", got)
+// TestX11SyncXIMCallKeepsEventOrder makes the input method send a commit and
+// a forwarded key press and release while libX11 waits for the reply to a
+// synchronous request, and another commit and key press after the reply. The
+// events libX11 put back come in the order the input method sent them, and
+// the messages after the reply stay on Xlib's queue, to be handled one by
+// one. No key event goes to the input method again.
+func TestX11SyncXIMCallKeepsEventOrder(t *testing.T) {
+	requests := []struct {
+		name string
+		make func(t *testing.T, w *Window)
+	}{
+		{"ResetInputContext", func(t *testing.T, w *Window) {
+			if err := w.ResetInputContext(); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"SetTextInputRect", func(_ *testing.T, w *Window) { w.SetTextInputRect(10, 20, 1, 16) }},
+	}
+	for _, r := range requests {
+		t.Run(r.name, func(t *testing.T) {
+			forEachLibX11(t, func(t *testing.T, serialMark bool) {
+				f, w := newFakeXlib(t, serialMark)
+				f.text = "안"
+				f.onRequest = func() (before, after []ximMessage) {
+					return []ximMessage{
+						commit("녕"),
+						forward(keyEvent(_KeyPress, keycodeSpace, 10, 100)),
+						forward(keyEvent(_KeyRelease, keycodeSpace, 11, 105)),
+					}, []ximMessage{
+						commit("하"),
+						forward(keyEvent(_KeyPress, keycodeB, 12, 110)),
+					}
+				}
+
+				r.make(t, w)
+
+				pending := _glfw.platformWindow.pendingX11Events
+				var got []string
+				for _, e := range pending {
+					got = append(got, describeKeyEvent(e))
+				}
+				want := []string{"press 0 skip", "press 65 skip", "release 65"}
+				if !slices.Equal(got, want) {
+					t.Errorf("events put back = %v, want %v", got, want)
+				}
+				if len(f.queue) != 2 {
+					t.Errorf("Xlib's queue holds %d events, want the 2 messages after the reply", len(f.queue))
+				}
+
+				if err := x11PollEvents(); err != nil {
+					t.Fatal(err)
+				}
+				if f.text != "안녕 하b" {
+					t.Errorf("text = %q, want %q", f.text, "안녕 하b")
+				}
+				if len(f.forwarded) != 0 {
+					t.Errorf("key events went to the input method again: %v", f.forwarded)
+				}
+			})
+		})
+	}
+}
+
+func describeKeyEvent(e pendingX11Event) string {
+	s := "press"
+	if e.event.EventType() == _KeyRelease {
+		s = "release"
+	}
+	s = fmt.Sprintf("%s %d", s, e.event.xkey().Keycode)
+	if e.skipFilter {
+		s += " skip"
+	}
+	return s
+}
+
+// TestX11PutBackEventsAfterQueuedOnes makes a second synchronous request
+// while the events put back during the first are handled: the text callback
+// of the first commit resets the input context, and the input method commits
+// again. The second commit comes after the events of the first request, and
+// only its key event goes through XFilterEvent, as the mark is on it.
+func TestX11PutBackEventsAfterQueuedOnes(t *testing.T) {
+	forEachLibX11(t, func(t *testing.T, serialMark bool) {
+		f, w := newFakeXlib(t, serialMark)
+		f.text = "안"
+		requests := [][]ximMessage{
+			{commit("녕"), forward(keyEvent(_KeyPress, keycodeSpace, 10, 100))},
+			{commit("요")},
+		}
+		f.onRequest = func() (before, after []ximMessage) {
+			before, requests = requests[0], requests[1:]
+			return before, nil
+		}
+		w.platform.textInputCallback = func(w *Window, text string) {
+			f.text += text
+			if text == "녕" {
+				if err := w.ResetInputContext(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+
+		w.SetTextInputRect(10, 20, 1, 16)
+		if err := x11PollEvents(); err != nil {
+			t.Fatal(err)
+		}
+		if f.text != "안녕 요" {
+			t.Errorf("text = %q, want %q", f.text, "안녕 요")
+		}
+		if len(f.forwarded) != 0 {
+			t.Errorf("key events went to the input method again: %v", f.forwarded)
 		}
 	})
+}
 
-	t.Run("inverted release+press+commit plus trailing motion preserves tail", func(t *testing.T) {
-		got := normalizeXIMPutBackEvents([]_XEvent{krSpace, kpSpace, kp0, motion})
-		if len(got) != 4 ||
-			got[0].event.EventType() != _KeyPress || got[0].event.xkey().Keycode != 0 || !got[0].skipFilter ||
-			got[1].event.EventType() != _KeyPress || got[1].event.xkey().Keycode != 65 || got[1].skipFilter ||
-			got[2].event.EventType() != _KeyRelease || got[2].event.xkey().Keycode != 65 || got[2].skipFilter ||
-			got[3].event.EventType() != _MotionNotify {
-			t.Fatalf("unexpected result: %+v", got)
-		}
-	})
+// TestX11SpotLocationAfterTextInputEnds sets a spot location that waits, and
+// ends text input before it goes. The spot location still goes. A spot
+// location that XSetICValues did not set goes when it is set again.
+func TestX11SpotLocationAfterTextInputEnds(t *testing.T) {
+	f, w := newFakeXlib(t, true)
 
-	t.Run("different window prefix is not reordered", func(t *testing.T) {
-		got := normalizeXIMPutBackEvents([]_XEvent{kpOtherWin, kp0})
-		if got[0].event.xany().Window != w2 || got[0].skipFilter || got[1].event.xkey().Keycode != 0 || got[1].skipFilter {
-			t.Fatalf("unexpected result: %+v", got)
-		}
-	})
+	w.deferXIMSpotLocation()
+	w.SetTextInputRect(12, 20, 1, 16)
+	w.x11SetTextInputEnabled(false)
+	f.now = f.now.Add(ximSpotLocationDefer)
+	if err := x11PollEvents(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []_XPoint{{X: 12, Y: 36}}; !slices.Equal(f.spots, want) {
+		t.Fatalf("spot locations = %v, want %v", f.spots, want)
+	}
 
-	t.Run("commit-only pair keeps skipFilter false", func(t *testing.T) {
-		got := normalizeXIMPutBackEvents([]_XEvent{kp0, kp0})
-		if got[0].skipFilter || got[1].skipFilter {
-			t.Fatalf("commit-only pair should not set skipFilter: %+v", got)
+	f.failNestedList = true
+	w.SetTextInputRect(30, 20, 1, 16)
+	f.failNestedList = false
+	w.SetTextInputRect(30.4, 20, 1, 16)
+	if want := []_XPoint{{X: 12, Y: 36}, {X: 30, Y: 36}}; !slices.Equal(f.spots, want) {
+		t.Fatalf("spot locations = %v, want %v", f.spots, want)
+	}
+}
+
+// TestX11SpotLocationSetDuringXSetICValues sets the spot location back to
+// the one sent before while XSetICValues sends another. The one set last goes
+// after the call.
+func TestX11SpotLocationSetDuringXSetICValues(t *testing.T) {
+	f, w := newFakeXlib(t, true)
+	w.SetTextInputRect(5, 20, 1, 16)
+	f.onRequest = func() (before, after []ximMessage) {
+		f.onRequest = nil
+		w.SetTextInputRect(5.2, 20, 1, 16)
+		return nil, nil
+	}
+	w.SetTextInputRect(30, 20, 1, 16)
+	if err := x11PollEvents(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []_XPoint{{X: 5, Y: 36}, {X: 30, Y: 36}, {X: 5, Y: 36}}; !slices.Equal(f.spots, want) {
+		t.Fatalf("spot locations = %v, want %v", f.spots, want)
+	}
+}
+
+// TestX11WaitEventsEndsForSpotLocation waits for events, with no event to
+// come, while a spot location waits for ximSpotLocationDefer. The wait ends
+// when the spot location can go, and the spot location goes.
+func TestX11WaitEventsEndsForSpotLocation(t *testing.T) {
+	f, w := newFakeXlib(t, true)
+	stub(t, &ximNow, time.Now)
+
+	var connection, empty [2]int
+	for _, p := range []*[2]int{&connection, &empty} {
+		if err := unix.Pipe2(p[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+			t.Fatal(err)
 		}
+		t.Cleanup(func() {
+			unix.Close(p[0])
+			unix.Close(p[1])
+		})
+	}
+	stub(t, &xConnectionNumber, func(uintptr) int32 { return int32(connection[0]) })
+	_glfw.platformWindow.emptyEventPipe = empty
+
+	w.deferXIMSpotLocation()
+	w.SetTextInputRect(12, 20, 1, 16)
+	if len(f.spots) != 0 {
+		t.Fatalf("spot locations = %v before the wait ended", f.spots)
+	}
+
+	done := make(chan error)
+	go func() { done <- x11WaitEvents() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		writeEmptyEvent()
+		<-done
+		t.Fatal("the wait did not end when the spot location could go")
+	}
+	if want := []_XPoint{{X: 12, Y: 36}}; !slices.Equal(f.spots, want) {
+		t.Fatalf("spot locations = %v, want %v", f.spots, want)
+	}
+}
+
+func TestSpotLocationDeadline(t *testing.T) {
+	_, w := newFakeXlib(t, true)
+	if _, ok := spotLocationDeadline(); ok {
+		t.Fatal("a deadline with no spot location")
+	}
+
+	w.deferXIMSpotLocation()
+	w.SetTextInputRect(12, 20, 1, 16)
+	deadline, ok := spotLocationDeadline()
+	if want := ximNow().Add(ximSpotLocationDefer); !ok || !deadline.Equal(want) {
+		t.Fatalf("deadline = %v, %v, want %v", deadline, ok, want)
+	}
+
+	// While the input method composes, the spot location waits for the
+	// composition to end, which an event reports.
+	w.native.composing = true
+	if _, ok := spotLocationDeadline(); ok {
+		t.Fatal("a deadline while the input method composes")
+	}
+}
+
+func TestQueuePutBackEvents(t *testing.T) {
+	_, _ = newFakeXlib(t, true)
+	commitPress := keyEvent(_KeyPress, 0, 600, 0)
+	spacePress := keyEvent(_KeyPress, keycodeSpace, 10, 100)
+	spaceRelease := keyEvent(_KeyRelease, keycodeSpace, 11, 105)
+	// The TCP transport of libX11 wakes itself with a key press on a window
+	// of its own, which XFilterEvent has to see.
+	wake := keyEvent(_KeyPress, 0, 601, 0)
+	wake.xkey().Window = testIMWindow
+
+	// Newest first, as libX11 puts them back.
+	queuePutBackEvents([]_XEvent{spaceRelease, wake, spacePress, commitPress})
+	queuePutBackEvents(nil)
+	var got []string
+	for _, e := range _glfw.platformWindow.pendingX11Events {
+		got = append(got, describeKeyEvent(e))
+	}
+	if want := []string{"press 0 skip", "press 65 skip", "press 0", "release 65"}; !slices.Equal(got, want) {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+
+	// The mark moved to the newest event, so the one before skips XFilterEvent.
+	queuePutBackEvents([]_XEvent{commitPress})
+	got = got[:0]
+	for _, e := range _glfw.platformWindow.pendingX11Events {
+		got = append(got, describeKeyEvent(e))
+	}
+	if want := []string{"press 0 skip", "press 65 skip", "press 0", "release 65 skip", "press 0"}; !slices.Equal(got, want) {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+}
+
+// TestCallXIMSyncWithoutMark leaves the queue as it was when a call takes the
+// mark off the queue, which no call does.
+func TestCallXIMSyncWithoutMark(t *testing.T) {
+	f, _ := newFakeXlib(t, true)
+	a := keyEvent(_KeyPress, keycodeB, 20, 200)
+	b := keyEvent(_KeyRelease, keycodeB, 21, 205)
+	f.queue = []_XEvent{a, b}
+
+	callXIMSync(func() {
+		if !isPutBackMark(&f.queue[0]) {
+			t.Fatal("no mark on the head of the queue")
+		}
+		f.queue = f.queue[1:]
 	})
+	if len(f.queue) != 2 || f.queue[0] != a || f.queue[1] != b {
+		t.Fatal("the queue changed")
+	}
+	if len(_glfw.platformWindow.pendingX11Events) != 0 {
+		t.Fatal("events queued as put back")
+	}
 }

@@ -98,6 +98,14 @@ func waitForAnyEvent(timeout *float64) bool {
 	if len(_glfw.platformWindow.pendingX11Events) > 0 {
 		return true
 	}
+	// No event comes when a spot location stops waiting, so the wait ends
+	// then.
+	if deadline, ok := spotLocationDeadline(); ok {
+		wait := max(deadline.Sub(ximNow()).Seconds(), 0)
+		if timeout == nil || wait < *timeout {
+			timeout = &wait
+		}
+	}
 
 	fds := []unix.PollFd{
 		{Fd: int32(xConnectionNumber(_glfw.platformWindow.display)), Events: unix.POLLIN},
@@ -2054,6 +2062,7 @@ func (w *Window) x11DestroyWindow() error {
 		xDestroyIC(w.platform.ic)
 		w.platform.ic = 0
 		w.platform.spotLocationPending = false
+		w.platform.spotLocationSent = false
 	}
 
 	if w.platform.syncCounter != 0 {
@@ -2717,57 +2726,61 @@ func x11RawMouseMotionSupported() bool {
 	return _glfw.platformWindow.xi.available
 }
 
+// drainPendingX11Events handles the events libX11 put back during a
+// synchronous XIM call.
 func drainPendingX11Events() error {
-	for len(_glfw.platformWindow.pendingX11Events) > 0 {
-		pe := _glfw.platformWindow.pendingX11Events[0]
-		_glfw.platformWindow.pendingX11Events = _glfw.platformWindow.pendingX11Events[1:]
-		if len(_glfw.platformWindow.pendingX11Events) == 0 {
-			_glfw.platformWindow.pendingX11Events = _glfw.platformWindow.pendingX11Events[:0]
+	pw := &_glfw.platformWindow
+	for len(pw.pendingX11Events) > 0 {
+		e := pw.pendingX11Events[0]
+		pw.pendingX11Events = pw.pendingX11Events[1:]
+		if len(pw.pendingX11Events) == 0 {
+			pw.pendingX11Events = nil
 		}
-		if err := processEventWithOptions(&pe.event, pe.skipFilter); err != nil {
+		if err := processEventWithOptions(&e.event, e.skipFilter); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func x11PollEvents() error {
-	drainEmptyEvents()
+// dispatchX11Events handles the events that are queued, the events libX11
+// put back during a synchronous XIM call first.
+func dispatchX11Events() error {
+	pw := &_glfw.platformWindow
+	pw.pollDepth++
+	defer func() { pw.pollDepth-- }()
 
-	_glfw.platformWindow.inPollEvents = true
-	defer func() {
-		_glfw.platformWindow.inPollEvents = false
-	}()
-
-	xPending(_glfw.platformWindow.display)
+	xPending(pw.display)
 
 	for {
 		if err := drainPendingX11Events(); err != nil {
 			return err
 		}
-		if xQLength(_glfw.platformWindow.display) == 0 {
-			break
+		if xQLength(pw.display) == 0 {
+			return nil
 		}
 		var event _XEvent
-		xNextEvent(_glfw.platformWindow.display, &event)
+		xNextEvent(pw.display, &event)
 		if err := processEvent(&event); err != nil {
 			return err
 		}
 	}
-	_glfw.platformWindow.inPollEvents = false
+}
 
-	// Flush any deferred XNSpotLocation updates once no XIM key/preedit
-	// sequence is in flight and Xlib's event queue is empty.
-	flushPendingSpotLocations()
+func x11PollEvents() error {
+	drainEmptyEvents()
 
-	// Deliver any events captured while flushing XSetICValues right away
-	// in normalized FIFO order.
-	if len(_glfw.platformWindow.pendingX11Events) > 0 {
-		_glfw.platformWindow.inPollEvents = true
-		if err := drainPendingX11Events(); err != nil {
+	if err := dispatchX11Events(); err != nil {
+		return err
+	}
+
+	// The spot locations set while the events were handled go to the input
+	// method now, and then the events of its answer are handled. A poll that
+	// a callback runs leaves them to the poll it runs in.
+	if flushPendingSpotLocations() {
+		if err := dispatchX11Events(); err != nil {
 			return err
 		}
-		_glfw.platformWindow.inPollEvents = false
 	}
 
 	if window := _glfw.platformWindow.disabledCursorWindow; window != nil {

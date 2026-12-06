@@ -109,6 +109,7 @@ var (
 	xOpenIM                    func(display uintptr, db uintptr, resName uintptr, resClass uintptr) uintptr
 	xPeekEvent                 func(display uintptr, eventReturn *_XEvent) int32
 	xPending                   func(display uintptr) int32
+	xPutBackEvent              func(display uintptr, event *_XEvent) int32
 	xQLength                   func(display uintptr) int32
 	xQueryExtension            func(display uintptr, name string, majorOpcodeReturn, firstEventReturn, firstErrorReturn *int32) bool
 	xQueryPointer              func(display uintptr, w _XID, rootReturn, childReturn *_XID, rootXReturn, rootYReturn, winXReturn, winYReturn *int32, maskReturn *uint32) bool
@@ -289,6 +290,7 @@ func initLibX11() error {
 	purego.RegisterLibFunc(&xOpenIM, lib, "XOpenIM")
 	purego.RegisterLibFunc(&xPeekEvent, lib, "XPeekEvent")
 	purego.RegisterLibFunc(&xPending, lib, "XPending")
+	purego.RegisterLibFunc(&xPutBackEvent, lib, "XPutBackEvent")
 	purego.RegisterLibFunc(&xQLength, lib, "XQLength")
 	purego.RegisterLibFunc(&xQueryExtension, lib, "XQueryExtension")
 	purego.RegisterLibFunc(&xQueryPointer, lib, "XQueryPointer")

@@ -19,6 +19,7 @@ package glfw
 import (
 	"slices"
 	"sync"
+	"time"
 	"unicode"
 	"unsafe"
 
@@ -258,6 +259,7 @@ func preeditStartCallback(ic uintptr, clientData uintptr, callData uintptr) uint
 	// A new composition means the input method dropped the discarded one.
 	w.platform.discardedText = ""
 	w.clearPreedit()
+	w.deferXIMSpotLocation()
 	return ^uintptr(0)
 }
 
@@ -266,6 +268,7 @@ func preeditDoneCallback(ic uintptr, clientData uintptr, callData uintptr) uintp
 	if w == nil {
 		return 0
 	}
+	w.deferXIMSpotLocation()
 	w.clearPreedit()
 	w.inputPreedit()
 	return 0
@@ -303,6 +306,7 @@ func (w *Window) ResetInputContext() error {
 	} else {
 		w.platform.discardedText = string(w.platform.preeditText)
 	}
+	captureNormalizedPutBackEvents()
 	w.clearPreedit()
 	return nil
 }
@@ -360,6 +364,7 @@ func preeditDrawCallback(ic uintptr, clientData uintptr, callData uintptr) uintp
 		// one says nothing.
 		w.platform.discardedText = ""
 	}
+	w.deferXIMSpotLocation()
 	w.inputPreedit()
 	return 0
 }
@@ -369,6 +374,7 @@ func preeditCaretCallback(ic uintptr, clientData uintptr, callData uintptr) uint
 	if w == nil || callData == 0 {
 		return 0
 	}
+	w.deferXIMSpotLocation()
 	caret := (*_XIMPreeditCaretCallbackStruct)(unsafe.Pointer(callData))
 	position := resolvePreeditCaret(caret.Direction, int(caret.Position),
 		w.platform.preeditCaret, w.platform.preeditText)
@@ -476,6 +482,8 @@ func (w *Window) x11SetTextInputEnabled(enabled bool) {
 	if w.native.composing {
 		w.inputComposition("", 0, 0, true)
 	}
+	w.platform.spotLocationPending = false
+	w.platform.ximDeferUntil = time.Time{}
 	xUnsetICFocus(w.platform.ic)
 }
 
@@ -487,6 +495,148 @@ var (
 	spotLocationValue _XPoint
 )
 
+// ximSpotLocationDefer is how long synchronous XSetICValues(XNSpotLocation)
+// updates wait after XIM key/preedit activity so an in-flight asynchronous
+// XIM_PREEDIT_DRAW -> XIM_COMMIT -> XIM_FORWARD_EVENT sequence finishes
+// without libX11's _XimRead reversing put-back events.
+const ximSpotLocationDefer = 50 * time.Millisecond
+
+// ximNow is time.Now, overridable by tests.
+var ximNow = time.Now
+
+type pendingX11Event struct {
+	event      _XEvent
+	skipFilter bool // true for a moved synthetic XIM commit KeyPress (keycode 0)
+}
+
+func (w *Window) deferXIMSpotLocation() {
+	until := ximNow().Add(ximSpotLocationDefer)
+	if until.After(w.platform.ximDeferUntil) {
+		w.platform.ximDeferUntil = until
+	}
+}
+
+func (w *Window) canFlushSpotLocation() bool {
+	if w.platform.ic == 0 || !w.platform.spotLocationPending {
+		return false
+	}
+	if w.native.composing || len(w.platform.preeditText) > 0 {
+		return false
+	}
+	if _glfw.platformWindow.inPollEvents || len(_glfw.platformWindow.pendingX11Events) > 0 {
+		return false
+	}
+	if !w.platform.ximDeferUntil.IsZero() && ximNow().Before(w.platform.ximDeferUntil) {
+		return false
+	}
+	if _glfw.platformWindow.display != 0 && xEventsQueued != nil &&
+		xEventsQueued(_glfw.platformWindow.display, _QueuedAlready) != 0 {
+		return false
+	}
+	return true
+}
+
+func (w *Window) flushSpotLocation() {
+	if w.platform.ic == 0 || !w.platform.spotLocationPending {
+		return
+	}
+	w.platform.spotLocationPending = false
+	spotLocationValue = w.platform.spotLocation
+	list := xVaCreateNestedListPoint(0, &spotLocationName[0], &spotLocationValue, 0)
+	if list == 0 {
+		return
+	}
+	xSetICValues(w.platform.ic, "preeditAttributes", list, 0)
+	xFree(list)
+	captureNormalizedPutBackEvents()
+}
+
+func flushPendingSpotLocations() {
+	for _, w := range _glfw.windows {
+		if w.canFlushSpotLocation() {
+			w.flushSpotLocation()
+		}
+	}
+}
+
+func isSyntheticXIMCommit(ev *_XEvent) bool {
+	return ev.EventType() == _KeyPress && ev.xkey().Keycode == 0 && ev.xkey().Time == 0
+}
+
+func isKeyEventForWindow(ev *_XEvent, win _XID) bool {
+	typ := ev.EventType()
+	return (typ == _KeyPress || typ == _KeyRelease) && ev.xany().Window == win
+}
+
+// normalizeXIMPutBackEvents detects a LIFO-reversed prefix of fabricated key
+// events prepended onto Xlib's queue by libX11's _XimRead -> XPutBackEvent
+// during a synchronous XIM round-trip (e.g. [KeyPress(Space), KeyPress(0)]
+// produced from XIM_COMMIT followed by XIM_FORWARD_EVENT), and restores FIFO
+// order while marking moved synthetic commit events to skip XFilterEvent so
+// libX11's single IS_FABRICATED(im) flag remains intact for the forwarded key.
+func normalizeXIMPutBackEvents(events []_XEvent) []pendingX11Event {
+	out := make([]pendingX11Event, len(events))
+	for i := range events {
+		out[i].event = events[i]
+	}
+	if len(events) < 2 {
+		return out
+	}
+	firstTyp := events[0].EventType()
+	if firstTyp != _KeyPress && firstTyp != _KeyRelease {
+		return out
+	}
+	win := events[0].xany().Window
+	lastCommit := -1
+	for i := range events {
+		if !isKeyEventForWindow(&events[i], win) {
+			break
+		}
+		if isSyntheticXIMCommit(&events[i]) {
+			lastCommit = i
+		}
+	}
+	if lastCommit <= 0 {
+		return out
+	}
+	for l, r := 0, lastCommit; l < r; l, r = l+1, r-1 {
+		out[l], out[r] = out[r], out[l]
+	}
+	hasLaterNonZeroKey := false
+	for i := lastCommit; i >= 0; i-- {
+		if isSyntheticXIMCommit(&out[i].event) {
+			if hasLaterNonZeroKey {
+				out[i].skipFilter = true
+			}
+		} else {
+			hasLaterNonZeroKey = true
+		}
+	}
+	return out
+}
+
+// captureNormalizedPutBackEvents drains any events already sitting in Xlib's
+// in-memory queue right after a synchronous XIM call and appends them in
+// normalized FIFO order to pendingX11Events.
+func captureNormalizedPutBackEvents() {
+	dpy := _glfw.platformWindow.display
+	if dpy == 0 || xEventsQueued == nil || xNextEvent == nil {
+		return
+	}
+	n := int(xEventsQueued(dpy, _QueuedAlready))
+	if n < 2 {
+		return
+	}
+	drained := make([]_XEvent, n)
+	for i := range drained {
+		xNextEvent(dpy, &drained[i])
+	}
+	_glfw.platformWindow.pendingX11Events = append(
+		_glfw.platformWindow.pendingX11Events,
+		normalizeXIMPutBackEvents(drained)...,
+	)
+}
+
 // platformSetTextInputRect puts the input method's composition or candidate
 // window under the caret: the spot location is the left end of its baseline.
 func (w *Window) x11SetTextInputRect() {
@@ -494,13 +644,16 @@ func (w *Window) x11SetTextInputRect() {
 		return
 	}
 	r := w.native.textRect
-	spotLocationValue = _XPoint{X: int16(r[0]), Y: int16(r[1] + r[3])}
-	list := xVaCreateNestedListPoint(0, &spotLocationName[0], &spotLocationValue, 0)
-	if list == 0 {
+	pt := _XPoint{X: int16(r[0]), Y: int16(r[1] + r[3])}
+	if w.platform.hasSpotLocation && w.platform.spotLocation == pt {
 		return
 	}
-	xSetICValues(w.platform.ic, "preeditAttributes", list, 0)
-	xFree(list)
+	w.platform.spotLocation = pt
+	w.platform.hasSpotLocation = true
+	w.platform.spotLocationPending = true
+	if w.canFlushSpotLocation() {
+		w.flushSpotLocation()
+	}
 }
 
 func (w *Window) x11SetTextInputContext() {}

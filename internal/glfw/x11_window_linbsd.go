@@ -95,6 +95,10 @@ func waitForX11Event(timeout *float64) bool {
 // waitForAnyEvent waits for event data to arrive on any event file
 // descriptor.
 func waitForAnyEvent(timeout *float64) bool {
+	if len(_glfw.platformWindow.pendingX11Events) > 0 {
+		return true
+	}
+
 	fds := []unix.PollFd{
 		{Fd: int32(xConnectionNumber(_glfw.platformWindow.display)), Events: unix.POLLIN},
 		{Fd: int32(_glfw.platformWindow.emptyEventPipe[0]), Events: unix.POLLIN},
@@ -1147,6 +1151,10 @@ func releaseMonitor(window *Window) {
 
 // processEvent processes the specified X event.
 func processEvent(event *_XEvent) error {
+	return processEventWithOptions(event, false)
+}
+
+func processEventWithOptions(event *_XEvent, skipFilter bool) error {
 	var keycode int
 	var filtered bool
 
@@ -1155,7 +1163,7 @@ func processEvent(event *_XEvent) error {
 		keycode = int(event.xkey().Keycode)
 	}
 
-	if _glfw.platformWindow.im != 0 {
+	if !skipFilter && _glfw.platformWindow.im != 0 {
 		filtered = xFilterEvent(event, _None)
 	}
 
@@ -1276,7 +1284,11 @@ func processEvent(event *_XEvent) error {
 		// input method takes is already part of the text it commits, and
 		// acting on the key as well would apply it twice.
 		if filtered && window.textInputActive() {
+			window.deferXIMSpotLocation()
 			return nil
+		}
+		if keycode == 0 {
+			window.deferXIMSpotLocation()
 		}
 
 		// HACK: Do not report the key press events duplicated by XIM
@@ -2041,6 +2053,7 @@ func (w *Window) x11DestroyWindow() error {
 	if w.platform.ic != 0 {
 		xDestroyIC(w.platform.ic)
 		w.platform.ic = 0
+		w.platform.spotLocationPending = false
 	}
 
 	if w.platform.syncCounter != 0 {
@@ -2704,17 +2717,57 @@ func x11RawMouseMotionSupported() bool {
 	return _glfw.platformWindow.xi.available
 }
 
+func drainPendingX11Events() error {
+	for len(_glfw.platformWindow.pendingX11Events) > 0 {
+		pe := _glfw.platformWindow.pendingX11Events[0]
+		_glfw.platformWindow.pendingX11Events = _glfw.platformWindow.pendingX11Events[1:]
+		if len(_glfw.platformWindow.pendingX11Events) == 0 {
+			_glfw.platformWindow.pendingX11Events = _glfw.platformWindow.pendingX11Events[:0]
+		}
+		if err := processEventWithOptions(&pe.event, pe.skipFilter); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func x11PollEvents() error {
 	drainEmptyEvents()
 
+	_glfw.platformWindow.inPollEvents = true
+	defer func() {
+		_glfw.platformWindow.inPollEvents = false
+	}()
+
 	xPending(_glfw.platformWindow.display)
 
-	for xQLength(_glfw.platformWindow.display) != 0 {
+	for {
+		if err := drainPendingX11Events(); err != nil {
+			return err
+		}
+		if xQLength(_glfw.platformWindow.display) == 0 {
+			break
+		}
 		var event _XEvent
 		xNextEvent(_glfw.platformWindow.display, &event)
 		if err := processEvent(&event); err != nil {
 			return err
 		}
+	}
+	_glfw.platformWindow.inPollEvents = false
+
+	// Flush any deferred XNSpotLocation updates once no XIM key/preedit
+	// sequence is in flight and Xlib's event queue is empty.
+	flushPendingSpotLocations()
+
+	// Deliver any events captured while flushing XSetICValues right away
+	// in normalized FIFO order.
+	if len(_glfw.platformWindow.pendingX11Events) > 0 {
+		_glfw.platformWindow.inPollEvents = true
+		if err := drainPendingX11Events(); err != nil {
+			return err
+		}
+		_glfw.platformWindow.inPollEvents = false
 	}
 
 	if window := _glfw.platformWindow.disabledCursorWindow; window != nil {

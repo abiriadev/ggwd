@@ -9,6 +9,7 @@ package glfw
 
 import (
 	"sync/atomic"
+	"time"
 )
 
 // This file is the Go translation of x11_platform_linbsd.h: the X11-specific
@@ -35,6 +36,16 @@ type platformWindowState struct {
 	// rather than drop, and which is then no longer anyone's input. It is
 	// empty once such a commit has been seen or a new composition has begun.
 	discardedText string
+
+	// Deferred XNSpotLocation update state. Calling synchronous XSetICValues
+	// while composing or while XIM is processing a forwarded key press runs
+	// libX11's _XimRead (XIfEvent on ClientMessage), which can pull queued
+	// XIM_COMMIT and XIM_FORWARD_EVENT replies and prepend them onto Xlib's
+	// queue via XPutBackEvent in LIFO order.
+	spotLocation        _XPoint
+	hasSpotLocation     bool
+	spotLocationPending bool
+	ximDeferUntil       time.Time
 
 	// Callbacks for the text the input method produces: composition updates
 	// and committed text, plus the one asking whether the application is
@@ -117,6 +128,12 @@ type platformLibraryWindowState struct {
 	hiddenCursorHandle _XID
 	// XID to *Window mapping (replaces the C implementation's XContext)
 	windowsByXID map[_XID]*Window
+	// inPollEvents is true while x11PollEvents is dispatching events, so
+	// synchronous XSetICValues calls are deferred until the poll batch ends.
+	inPollEvents bool
+	// pendingX11Events holds events drained from Xlib whose order was
+	// normalized after a synchronous XIM call (see captureNormalizedPutBackEvents).
+	pendingX11Events []pendingX11Event
 	// XIM input method
 	im uintptr
 	// The input style input contexts are created with, which is on-the-spot

@@ -397,27 +397,27 @@ type wlWindowState struct {
 
 // wlLibraryState holds process-wide Wayland state embedded in platformLibraryWindowState.
 type wlLibraryState struct {
-	display            uintptr // wl_display
-	displayFD          int
-	registry           uintptr // wl_registry
-	compositor         uintptr // wl_compositor
-	compositorVersion  uint32
-	subcompositor      uintptr // wl_subcompositor
+	display                  uintptr // wl_display
+	displayFD                int
+	registry                 uintptr // wl_registry
+	compositor               uintptr // wl_compositor
+	compositorVersion        uint32
+	subcompositor            uintptr // wl_subcompositor
 	shm                      uintptr // wl_shm
 	dataDeviceManager        uintptr // wl_data_device_manager
 	dataDeviceManagerVersion uint32
 	xdgWmBase                uintptr // xdg_wm_base
-	xdgWmBaseVersion   uint32
-	decorationManager  uintptr // zxdg_decoration_manager_v1
-	fractionalScaleMgr uintptr // wp_fractional_scale_manager_v1
-	viewporter         uintptr // wp_viewporter
-	cursorShapeMgr     uintptr // wp_cursor_shape_manager_v1
-	textInputMgr       uintptr // zwp_text_input_manager_v3
-	activationMgr      uintptr // xdg_activation_v1
-	xdgOutputMgr       uintptr // zxdg_output_manager_v1
-	relativePointerMgr uintptr // zwp_relative_pointer_manager_v1
-	pointerConstraints uintptr // zwp_pointer_constraints_v1
-	xdgExporterV2      uintptr // zxdg_exporter_v2
+	xdgWmBaseVersion         uint32
+	decorationManager        uintptr // zxdg_decoration_manager_v1
+	fractionalScaleMgr       uintptr // wp_fractional_scale_manager_v1
+	viewporter               uintptr // wp_viewporter
+	cursorShapeMgr           uintptr // wp_cursor_shape_manager_v1
+	textInputMgr             uintptr // zwp_text_input_manager_v3
+	activationMgr            uintptr // xdg_activation_v1
+	xdgOutputMgr             uintptr // zxdg_output_manager_v1
+	relativePointerMgr       uintptr // zwp_relative_pointer_manager_v1
+	pointerConstraints       uintptr // zwp_pointer_constraints_v1
+	xdgExporterV2            uintptr // zxdg_exporter_v2
 
 	// Anonymous mmap arena and built extension wl_interface pointers.
 	arena *wlArena

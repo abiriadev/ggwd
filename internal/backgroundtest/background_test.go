@@ -99,6 +99,11 @@ func run() error {
 				return nil
 			}
 			if phase == 1 {
+				// The loop shows a window itself once its first frame is presented, which
+				// must not undo the Hide that frame's handler asked for.
+				if w.IsVisible() {
+					return errors.New("phase 1: the window is visible after Hide")
+				}
 				phase = 2
 				next()
 				return nil

@@ -510,7 +510,11 @@ func (u *glfwBackend) updateWindow() (screenWidth, screenHeight int, err error) 
 	// Showing the window (and the focus and size adjustments that go with it) is skipped when the window
 	// is initially invisible, so an application started with SetWindowVisible(false) never shows a window.
 	// A later SetWindowVisible(true) shows it through the regular path.
-	if u.bufferOnceSwapped && u.settings.isInitWindowVisible() {
+	//
+	// Nor is it done while the app has the window hidden: a Hide from the first frame's handler
+	// is applied before this runs, and showing the window here would undo it. It is done once
+	// the app shows the window again.
+	if u.bufferOnceSwapped && u.settings.isInitWindowVisible() && u.userVisible.Load() {
 		var err error
 		u.showWindowOnce.Do(func() {
 			// Show the window after first buffer swap to avoid flash of white especially on Windows.

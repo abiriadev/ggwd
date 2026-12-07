@@ -33,7 +33,7 @@ ggwd requires Go 1.27 or later, and so macOS 13 Ventura or later.
 
 On Linux and BSD, `GGWD_PLATFORM` controls the display backend:
 
-- `auto` (default): uses Wayland automatically in pure Wayland sessions (`WAYLAND_DISPLAY` or `WAYLAND_SOCKET` set without `DISPLAY`), and X11 otherwise (with automatic fallback to X11 if Wayland initialization fails and `DISPLAY` is set).
+- `auto` (default): uses Wayland when the session has it (`WAYLAND_DISPLAY` or `WAYLAND_SOCKET` set), falling back to X11 if Wayland initialization fails and `DISPLAY` is set, and X11 otherwise. A Wayland session that also runs XWayland therefore gets a native Wayland window, which knows the output's scale.
 - `wayland`: forces the native Wayland backend (`xdg-shell`, `fractional-scale-v1`, `viewporter`, `zxdg-decoration-v1`, `zwp-text-input-v3`, `wl_data_device`, procedural CSD fallback).
 - `x11`: forces the X11 backend.
 
@@ -44,10 +44,11 @@ Use `ggwd.Capabilities()` to query platform features (such as `WindowPosition`, 
 With [Nix](https://nixos.org), `nix develop` gives a shell with Go and, on
 Linux, the libraries ggwd opens at run time, their headers for the cgo
 struct checks (`-tags ggwdwlcheck,ggwdxlibcheck`), and an X server and a
-window manager to run the tests under, as CI does:
+window manager to run the tests under, as CI does. `GGWD_PLATFORM=x11` keeps
+them off the Wayland session they are started from:
 
 ```sh
-xvfb-run -a sh -c 'openbox & go test ./...'
+GGWD_PLATFORM=x11 xvfb-run -a sh -c 'openbox & go test ./...'
 ```
 
 ## License

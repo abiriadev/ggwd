@@ -24,7 +24,7 @@ const (
 
 // waylandDefaultInHybrid controls whether auto mode selects Wayland when both
 // Wayland (WAYLAND_DISPLAY / WAYLAND_SOCKET) and X11 (DISPLAY) are present.
-const waylandDefaultInHybrid = false
+const waylandDefaultInHybrid = true
 
 var (
 	activePlatform Platform
